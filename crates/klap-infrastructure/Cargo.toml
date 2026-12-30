@@ -31,5 +31,9 @@ walkdir.workspace = true
 [target."cfg(unix)".dependencies]
 rustix = { version = "1", features = ["fs"] }
 
+[target."cfg(target_os = \"linux\")".dependencies]
+ashpd.workspace = true
+futures.workspace = true
+
 [dev-dependencies]
 wiremock.workspace = true

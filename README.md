@@ -123,9 +123,24 @@ KLAP_SCREENSHOTS=captures cargo test -p klap-app --test screens
 cargo test -p klap-infrastructure --test live -- --ignored
 ```
 
-Sur GitHub, les tests tournent sous Linux à chaque changement. Pour tester aussi
-Windows et macOS, ou créer les installateurs, lancez **CI** ou **Packages** depuis
-l'onglet **Actions**.
+La CI GitHub est désactivée : `scripts/release.sh build` fait ces vérifications en
+local, sauf les appels réels. Pour la réactiver : `gh workflow enable ci.yml`. Les
+installateurs Windows et macOS se créent en lançant **Packages** depuis l'onglet
+**Actions**.
+
+## Publier une version
+
+Sans GitHub Actions, pour Linux x86_64 seulement. Il faut Podman, `gh` connecté et
+le SDK Flatpak : `flatpak install flathub org.freedesktop.Sdk//26.08`.
+
+```sh
+scripts/release.sh build   # vérifie, puis crée AppImage, deb, rpm et flatpak dans target/dist
+scripts/release.sh draft   # build, puis release GitHub en brouillon
+gh release edit v0.1.0 --draft=false   # publie ; GitHub crée alors le tag
+```
+
+La version vient de `Cargo.toml`. Pour `draft`, le commit doit déjà être poussé sur
+`main`.
 
 ## Licence
 

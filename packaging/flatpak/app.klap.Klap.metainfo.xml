@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>app.klap.Klap</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <name>Klap</name>
+  <summary>Rename and organize movies, series and anime</summary>
+  <summary xml:lang="fr">Renomme et range films, séries et animes</summary>
+  <description>
+    <p>Klap finds the titles of your videos on TMDB, TVDB and AniList, then renames them using the format you choose.</p>
+    <p xml:lang="fr">Klap retrouve les titres de vos vidéos sur TMDB, TVDB et AniList, puis les renomme selon le format que vous choisissez.</p>
+  </description>
+  <developer id="io.github.b3col3">
+    <name>b3col3</name>
+  </developer>
+  <launchable type="desktop-id">app.klap.Klap.desktop</launchable>
+  <url type="homepage">https://github.com/b3col3/klap</url>
+  <content_rating type="oars-1.1"/>
+</component>

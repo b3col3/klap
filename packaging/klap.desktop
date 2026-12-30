@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Klap
+Comment=Rename and organize movies, series and anime
+Comment[fr]=Renomme et range films, séries et animes
+Exec=klap
+Icon=klap
+Terminal=false
+Categories=AudioVideo;Video;
+StartupWMClass=klap

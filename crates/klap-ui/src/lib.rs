@@ -39,7 +39,7 @@ pub fn run(services: Services) {
                     cx,
                 ))),
                 window_min_size: Some(size(px(900.), px(560.))),
-                app_id: Some("klap".into()),
+                app_id: Some(app_id()),
                 ..TitleBar::window_options()
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
@@ -49,4 +49,10 @@ pub fn run(services: Services) {
             .detach_and_log_err(cx);
             cx.activate(true);
         });
+}
+
+/// Nom du lanceur : c'est par lui que le bureau retrouve l'icône de la fenêtre.
+/// Un flatpak impose le sien.
+fn app_id() -> String {
+    std::env::var("FLATPAK_ID").unwrap_or_else(|_| "klap".into())
 }

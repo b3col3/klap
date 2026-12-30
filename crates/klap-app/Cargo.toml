@@ -42,6 +42,7 @@ productName = "Klap"
 identifier = "app.klap.Klap"
 description = "Renomme et range films, séries et animes"
 category = "Video"
+authors = ["b3col3"]
 beforePackagingCommand = "cargo build --release -p klap-app"
 binaries = [{ path = "klap", main = true }]
 icons = [
@@ -52,3 +53,42 @@ icons = [
   "../../packaging/icon.ico",
   "../../packaging/icon.icns",
 ]
+
+# `libwayland-client` et `libvulkan` sont ouvertes à l'exécution : `ldd` ne les
+# montre pas.
+[package.metadata.packager.deb]
+depends = [
+  "libc6 (>= 2.39)",
+  "libgcc-s1",
+  "libxcb1",
+  "libxcb-xkb1",
+  "libxkbcommon0",
+  "libxkbcommon-x11-0",
+  "libwayland-client0",
+  "libvulkan1",
+]
+
+# Désignées par soname, pour convenir à Fedora comme à openSUSE. Liste tenue à la
+# main : `--auto-req` ajoute les dépendances indirectes propres à Ubuntu (libbsd).
+[package.metadata.generate-rpm]
+name = "klap"
+summary = "Renomme et range films, séries et animes"
+assets = [
+  { source = "target/release/klap", dest = "/usr/bin/klap", mode = "755" },
+  { source = "../../packaging/klap.desktop", dest = "/usr/share/applications/klap.desktop", mode = "644" },
+  { source = "../../packaging/icon-32.png", dest = "/usr/share/icons/hicolor/32x32/apps/klap.png", mode = "644" },
+  { source = "../../packaging/icon-128.png", dest = "/usr/share/icons/hicolor/128x128/apps/klap.png", mode = "644" },
+  { source = "../../packaging/icon-256.png", dest = "/usr/share/icons/hicolor/256x256/apps/klap.png", mode = "644" },
+  { source = "../../packaging/icon-512.png", dest = "/usr/share/icons/hicolor/512x512/apps/klap.png", mode = "644" },
+  { source = "../../LICENSE", dest = "/usr/share/licenses/klap/LICENSE", mode = "644", doc = true },
+]
+
+[package.metadata.generate-rpm.requires]
+"libc.so.6(GLIBC_2.39)(64bit)" = "*"
+"libgcc_s.so.1()(64bit)" = "*"
+"libxcb.so.1()(64bit)" = "*"
+"libxcb-xkb.so.1()(64bit)" = "*"
+"libxkbcommon.so.0()(64bit)" = "*"
+"libxkbcommon-x11.so.0()(64bit)" = "*"
+"libwayland-client.so.0()(64bit)" = "*"
+"libvulkan.so.1()(64bit)" = "*"

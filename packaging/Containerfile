@@ -1,0 +1,34 @@
+# Environnement de construction des paquets Linux, utilisé par scripts/release.sh.
+# Ubuntu 24.04 fixe la glibc minimale (2.39) des binaires produits.
+FROM docker.io/library/ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    RUSTUP_HOME=/opt/rustup \
+    CARGO_HOME=/opt/cargo \
+    PATH=/opt/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential ca-certificates cmake curl desktop-file-utils file git \
+      pkg-config xdg-utils \
+      libfontconfig-dev libwayland-dev libxkbcommon-dev libxcb1-dev \
+      libxkbcommon-x11-dev libvulkan1 mesa-vulkan-drivers fonts-dejavu-core \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path \
+      --profile minimal --default-toolchain stable --component clippy,rustfmt
+
+RUN cargo install cargo-packager --version 0.11.8 --locked \
+    && cargo install cargo-generate-rpm --version 0.21.1 --locked \
+    && rm -rf "$CARGO_HOME/registry"
+
+# cargo-packager 0.11.8 télécharge AppRun en mode 0764, que appimagetool refuse.
+# Un fichier déjà présent est gardé tel quel.
+RUN mkdir -p /root/.cache/.cargo-packager/AppImage \
+    && curl -fsSL -o /root/.cache/.cargo-packager/AppImage/AppRun-x86_64 \
+      https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64 \
+    && chmod 755 /root/.cache/.cargo-packager/AppImage/AppRun-x86_64
+
+# Pas de FUSE dans le conteneur ; le strip de linuxdeploy ne lit pas les
+# bibliothèques récentes.
+ENV APPIMAGE_EXTRACT_AND_RUN=1 NO_STRIP=1 CARGO_TERM_COLOR=always
+WORKDIR /src
