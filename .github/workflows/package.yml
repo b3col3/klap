@@ -1,0 +1,51 @@
+# Produit les installateurs, sans rien publier : ils sont joints à l'exécution.
+name: Packages
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, formats: "deb,appimage" }
+          - { os: windows-latest, formats: "wix" }
+          - { os: macos-latest, formats: "dmg" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig-dev libwayland-dev libxkbcommon-dev \
+            libxcb1-dev libxkbcommon-x11-dev
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install cargo-packager --version 0.11.8 --locked
+      # cargo-packager 0.11.8 télécharge AppRun en mode 0764, que appimagetool
+      # refuse. Un fichier déjà présent est gardé tel quel.
+      - name: Prepare AppRun
+        if: runner.os == 'Linux'
+        run: |
+          tools="$HOME/.cache/.cargo-packager/AppImage"
+          mkdir -p "$tools"
+          curl -fsSL -o "$tools/AppRun-x86_64" \
+            https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          chmod 755 "$tools/AppRun-x86_64"
+      - run: cargo packager --release --packages klap --formats ${{ matrix.formats }} --out-dir dist
+        shell: bash
+        env:
+          # Le strip de linuxdeploy ne lit pas les bibliothèques récentes.
+          NO_STRIP: "1"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: klap-${{ runner.os }}
+          path: dist
+          retention-days: 7

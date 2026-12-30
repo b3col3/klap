@@ -1,0 +1,27 @@
+[package]
+name = "klap-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+klap-domain.workspace = true
+klap-application.workspace = true
+fluent-bundle.workspace = true
+futures.workspace = true
+gpui-kit.workspace = true
+jiff.workspace = true
+sys-locale.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+unic-langid.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+gpui-kit = { workspace = true, features = ["test-support"] }

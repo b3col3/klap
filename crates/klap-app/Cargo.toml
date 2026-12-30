@@ -1,0 +1,54 @@
+[package]
+name = "klap-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "klap"
+path = "src/main.rs"
+
+[dependencies]
+klap-application.workspace = true
+klap-infrastructure.workspace = true
+klap-ui.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+gpui-kit = { workspace = true, features = ["test-support"] }
+klap-domain.workspace = true
+tempfile.workspace = true
+
+# Parcours de l'IHM dans une fenêtre hors écran. Demande un rendu GPU ou
+# logiciel (Mesa lavapipe) : à lancer explicitement.
+[[test]]
+name = "screens"
+path = "tests/screens.rs"
+harness = false
+test = false
+
+[package.metadata.packager]
+name = "klap"
+productName = "Klap"
+identifier = "app.klap.Klap"
+description = "Renomme et range films, séries et animes"
+category = "Video"
+beforePackagingCommand = "cargo build --release -p klap-app"
+binaries = [{ path = "klap", main = true }]
+icons = [
+  "../../packaging/icon-32.png",
+  "../../packaging/icon-128.png",
+  "../../packaging/icon-256.png",
+  "../../packaging/icon-512.png",
+  "../../packaging/icon.ico",
+  "../../packaging/icon.icns",
+]

@@ -1,0 +1,54 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-3.0-only"
+repository = "https://github.com/b3col3/klap"
+
+[workspace.dependencies]
+klap-domain = { path = "crates/klap-domain" }
+klap-application = { path = "crates/klap-application" }
+klap-infrastructure = { path = "crates/klap-infrastructure" }
+klap-ui = { path = "crates/klap-ui" }
+
+# Figé : GPUI est encore pré-1.0.
+gpui-kit = "=1.1.0"
+
+async-trait = "0.1"
+directories = "6"
+fluent-bundle = "0.16"
+futures = "0.3"
+hunch = "2.15"
+jiff = "1"
+keyring = "4.2"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "query"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sys-locale = "0.3"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# Figé : dernière version, l'auteur a cessé la maintenance. Isolé derrière le
+# port `Trash`.
+trash = "=5.4.2"
+unic-langid = { version = "0.9", features = ["macros"] }
+walkdir = "3"
+wiremock = "0.6"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.dev.package."*"]
+opt-level = 1
+debug = false
+
+[profile.release]
+lto = "thin"
+strip = true
