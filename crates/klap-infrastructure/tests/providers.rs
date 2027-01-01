@@ -5,7 +5,7 @@ use std::sync::Arc;
 use klap_application::{
     MetadataProvider, PortError, ProviderError, SearchQuery, SecretKey, SecretStore, TitleLanguage,
 };
-use klap_domain::{MediaKind, MediaMatch, ProviderId};
+use klap_domain::{Episode, MediaKind, MediaMatch, ProviderId};
 use klap_infrastructure::{AniList, Tmdb, Tvdb, http_client};
 use serde_json::json;
 use wiremock::{
@@ -17,7 +17,9 @@ struct Key(Option<&'static str>);
 
 impl SecretStore for Key {
     fn get(&self, key: SecretKey) -> Option<String> {
-        self.0.filter(|_| key != SecretKey::TvdbPin).map(Into::into)
+        match key {
+            SecretKey::Tmdb => self.0.map(Into::into),
+        }
     }
     fn set(&self, _: SecretKey, _: Option<&str>) -> Result<(), PortError> {
         Ok(())
@@ -29,11 +31,8 @@ fn tmdb(server: &MockServer, key: Option<&'static str>) -> Tmdb {
 }
 
 fn tvdb(server: &MockServer) -> Tvdb {
-    Tvdb::with_url(
-        http_client().unwrap(),
-        Arc::new(Key(Some("k"))),
-        &server.uri(),
-    )
+    let search = format!("{}/search", server.uri());
+    Tvdb::with_url(http_client().unwrap(), &server.uri(), &search)
 }
 
 fn query(title: &str, kind: MediaKind, year: Option<i32>) -> SearchQuery {
@@ -57,6 +56,7 @@ fn media(provider: ProviderId) -> MediaMatch {
         year: None,
         overview: None,
         poster_url: None,
+        links: klap_domain::Links::default(),
     }
 }
 
@@ -170,7 +170,7 @@ async fn tmdb_fills_untranslated_episodes_in_english() {
             .and(query_param("language", language))
             .and(query_param("append_to_response", "season/1"))
             .respond_with(ok(json!({ "seasons": [], "season/1": { "episodes": [
-                { "episode_number": 1, "season_number": 1, "name": names[0] },
+                { "episode_number": 1, "season_number": 1, "name": names[0], "air_date": "2017-12-01" },
                 { "episode_number": 2, "season_number": 1, "name": names[1] }
             ] } })))
             .mount(&server)
@@ -190,6 +190,8 @@ async fn tmdb_fills_untranslated_episodes_in_english() {
         .map(|e| e.title.as_deref().unwrap())
         .collect();
     assert_eq!(titles, ["Secrets", "Lies"]);
+    assert_eq!(episodes[0].aired.as_deref(), Some("2017-12-01"));
+    assert_eq!(episodes[1].aired, None);
 }
 
 #[tokio::test]
@@ -282,68 +284,135 @@ async fn anilist_returns_every_known_title() {
     );
 }
 
-#[tokio::test]
-async fn tvdb_logs_in_paginates_and_renews_its_token() {
-    let server = MockServer::start().await;
-    for (token, times) in [("old", 1), ("new", 1)] {
-        Mock::given(method("POST"))
-            .and(path("/login"))
-            .and(body_partial_json(json!({ "apikey": "k" })))
-            .respond_with(ok(
-                json!({ "status": "success", "data": { "token": token } }),
-            ))
-            .up_to_n_times(times)
-            .expect(times)
-            .mount(&server)
-            .await;
-    }
-    Mock::given(header("authorization", "Bearer old"))
-        .respond_with(ResponseTemplate::new(401))
-        .mount(&server)
+/// Sert la page d'une adresse du site.
+async fn page(server: &MockServer, at: &str, body: &str) {
+    Mock::given(path(at))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(body.to_owned(), "text/html"))
+        .mount(server)
         .await;
-    let pages = [
-        json!({ "data": { "episodes": [
-            { "seasonNumber": 1, "number": 1, "absoluteNumber": 1, "name": "Un" }] },
-            "links": { "next": "https://x/?page=1" } }),
-        json!({ "data": { "episodes": [
-            { "seasonNumber": 2, "number": 1, "absoluteNumber": 0, "name": "Deux" }] },
-            "links": { "next": null } }),
-    ];
-    for (index, page) in pages.into_iter().enumerate() {
-        Mock::given(path("/series/7/episodes/default/fra"))
-            .and(query_param("page", index.to_string()))
-            .and(header("authorization", "Bearer new"))
-            .respond_with(ok(page))
-            .mount(&server)
-            .await;
-    }
-    let episodes = tvdb(&server)
-        .episodes(&media(ProviderId::Tvdb), TitleLanguage::French)
-        .await
-        .unwrap();
-    let found: Vec<_> = episodes
-        .iter()
-        .map(|e| (e.season, e.number, e.absolute))
-        .collect();
-    assert_eq!(found, [(1, 1, Some(1)), (2, 1, None)]);
+}
+
+async fn redirect(server: &MockServer, from: &str, to: &str) {
+    let to = format!("{}{to}", server.uri());
+    Mock::given(path(from))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", to.as_str()))
+        .mount(server)
+        .await;
+}
+
+fn series_page(genre: &str) -> String {
+    format!(
+        "<div id='series_basic_info'><ul><li class='list-group-item'><strong>Status</strong></li>
+         <li class='list-group-item'><strong>Genres</strong><span><a> Action </a></span>
+         <span><a>{genre}</a></span></li></ul></div>"
+    )
+}
+
+/// Étiquette, identifiant et titre de chaque épisode.
+fn episode_list(episodes: &[(&str, u32, &str)]) -> String {
+    let line = |(label, id, title): &(&str, u32, &str)| {
+        format!(
+            "<li><h4 class='list-group-item-heading'><span class='text-muted episode-label'>{label}</span>
+             <a href='/series/x/episodes/{id}'>\n {title}\n </a></h4>
+             <ul class='list-inline'><li>July {id}, 2026</li><li>Netflix</li></ul></li>"
+        )
+    };
+    episodes.iter().map(line).collect()
 }
 
 #[tokio::test]
-async fn tvdb_prefers_translated_titles() {
+async fn tvdb_reads_episodes_from_the_site() {
     let server = MockServer::start().await;
-    Mock::given(path("/login"))
-        .respond_with(ok(json!({ "data": { "token": "t" } })))
+    redirect(&server, "/dereferrer/series/7", "/series/x").await;
+    page(&server, "/series/x", &series_page("Anime")).await;
+    let official = episode_list(&[
+        ("S01E01", 11, "L&uuml;gen"),
+        ("SPECIAL 0x2", 12, "Bonus"),
+        ("S02E01", 13, "Episode 1"),
+    ]);
+    page(&server, "/series/x/allseasons/official", &official).await;
+    let absolute = episode_list(&[("S01E01", 11, "a"), ("S01E02", 13, "b")]);
+    page(&server, "/series/x/allseasons/absolute", &absolute).await;
+    let anime = MediaMatch {
+        kind: MediaKind::Anime,
+        ..media(ProviderId::Tvdb)
+    };
+    let tvdb = tvdb(&server);
+    let episodes = tvdb.episodes(&anime, TitleLanguage::French).await.unwrap();
+    let found: Vec<_> = episodes
+        .iter()
+        .map(|e| (e.season, e.number, e.absolute, e.title.as_deref()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (1, 1, Some(1), Some("Lügen")),
+            (0, 2, None, Some("Bonus")),
+            (2, 1, Some(2), None)
+        ]
+    );
+    assert_eq!(episodes[0].aired.as_deref(), Some("2026-07-11"));
+
+    // Les traductions sont sur la page de l'épisode ; l'anglais sert de repli.
+    let title = |language: &str, title: &str| {
+        format!(
+            "<div class='change_translation_text' data-language='{language}' data-title='{title}'></div>"
+        )
+    };
+    let body = title("eng", "Lies") + &title("deu", "Lügen");
+    page(&server, "/dereferrer/episode/11", &body).await;
+    for (language, expected) in [
+        (TitleLanguage::German, "Lügen"),
+        (TitleLanguage::French, "Lies"),
+    ] {
+        let title = tvdb.episode_title(&episodes[0], language).await.unwrap();
+        assert_eq!(title.as_deref(), Some(expected));
+    }
+}
+
+#[tokio::test]
+async fn tvdb_reports_pages_it_does_not_understand() {
+    let bodies = [
+        "<html>Nouveau site</html>".to_owned(),
+        episode_list(&[("S01E01", 1, "a"), ("Saison 1 - 2", 2, "b")]),
+    ];
+    for body in bodies {
+        let server = MockServer::start().await;
+        redirect(&server, "/dereferrer/series/7", "/series/x").await;
+        page(&server, "/series/x", "").await;
+        page(&server, "/series/x/allseasons/official", &body).await;
+        let error = tvdb(&server)
+            .episodes(&media(ProviderId::Tvdb), TitleLanguage::French)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ProviderError::Invalid(..)), "{error}");
+    }
+}
+
+fn titans() -> serde_json::Value {
+    json!({
+        "objectID": "series-267440", "id": 267440, "name": "進撃の巨人", "year": "2013",
+        "country": "jpn", "primary_language": "jpn", "genres": null, "aliases": ["AoT"],
+        "translations": { "fra": "L'Attaque des Titans", "eng": "Attack on Titan", "jpn": "進撃の巨人" },
+        "remote_ids": [
+            { "id": "tt2560140", "sourceName": "IMDB", "type": 2 },
+            { "id": "1429", "sourceName": "TheMovieDB.com", "type": 12 }
+        ]
+    })
+}
+
+#[tokio::test]
+async fn tvdb_prefers_translated_titles_and_recognises_anime() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/search"))
+        .and(body_partial_json(json!({ "requests": [
+            { "params": { "query": "titans", "filters": "type:series" } }
+        ] })))
+        .respond_with(ok(json!({ "results": [{ "hits": [titans()] }] })))
         .mount(&server)
         .await;
-    Mock::given(path("/search"))
-        .and(query_param("type", "series"))
-        .respond_with(ok(json!({ "status": "success", "data": [{
-            "tvdb_id": "267440", "name": "進撃の巨人", "year": "2013", "country": "jpn",
-            "primary_language": "jpn", "genres": ["Anime", "Action"], "aliases": ["AoT"],
-            "translations": { "fra": "L'Attaque des Titans", "eng": "Attack on Titan", "jpn": "進撃の巨人" }
-        }] })))
-        .mount(&server)
-        .await;
+    page(&server, "/dereferrer/series/267440", &series_page("Anime")).await;
     let found = tvdb(&server)
         .search(&query("titans", MediaKind::Anime, None))
         .await
@@ -354,4 +423,115 @@ async fn tvdb_prefers_translated_titles() {
         (MediaKind::Anime, Some(2013))
     );
     assert!(found[0].aliases.contains(&"Attack on Titan".to_owned()));
+    assert_eq!(found[0].links.tmdb.as_deref(), Some("1429"));
+}
+
+#[tokio::test]
+async fn works_are_linked_by_their_identifiers() {
+    let server = MockServer::start().await;
+    page(&server, "/dereferrer/series/267440", &series_page("Anime")).await;
+    let hits = |hits: Vec<serde_json::Value>| ok(json!({ "results": [{ "hits": hits }] }));
+    Mock::given(body_partial_json(json!({ "requests": [
+        { "params": { "filters": "objectID:series-267440" } }
+    ] })))
+    .respond_with(hits(vec![titans()]))
+    .mount(&server)
+    .await;
+    // Deux films du même nom : seul l'identifiant départage.
+    let film = |id: u32, tmdb: &str| {
+        json!({
+            "objectID": format!("movie-{id}"), "name": "Dune", "genres": [],
+            "remote_ids": [{ "id": tmdb, "sourceName": "TheMovieDB.com" }]
+        })
+    };
+    Mock::given(body_partial_json(json!({ "requests": [
+        { "params": { "filters": "type:movie" } }
+    ] })))
+    .respond_with(hits(vec![film(1, "841"), film(2, "438631")]))
+    .mount(&server)
+    .await;
+    Mock::given(path("/tv/1429/external_ids"))
+        .respond_with(ok(json!({ "imdb_id": "", "tvdb_id": 267440 })))
+        .mount(&server)
+        .await;
+    Mock::given(path("/tv/1429"))
+        .respond_with(ok(json!({
+            "id": 1429, "name": "L'Attaque des Titans", "genres": [{ "id": 16 }],
+            "origin_country": ["JP"]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(path("/find/99"))
+        .and(query_param("external_source", "tvdb_id"))
+        .respond_with(ok(
+            json!({ "movie_results": [], "tv_results": [{ "id": 5, "name": "Dark" }] }),
+        ))
+        .mount(&server)
+        .await;
+
+    let (tmdb, tvdb) = (tmdb(&server, Some("k")), tvdb(&server));
+    let french = TitleLanguage::French;
+    let mut work = MediaMatch {
+        id: "1429".into(),
+        ..media(ProviderId::Tmdb)
+    };
+    work.links = tmdb.links(&work).await.unwrap();
+    let found = tvdb.equivalent(&work, french).await.unwrap().unwrap();
+    assert_eq!(
+        (found.id.as_str(), found.kind),
+        ("267440", MediaKind::Anime)
+    );
+    let back = tmdb.equivalent(&found, french).await.unwrap().unwrap();
+    assert_eq!((back.id.as_str(), back.kind), ("1429", MediaKind::Anime));
+
+    let unlinked = MediaMatch {
+        id: "99".into(),
+        ..media(ProviderId::Tvdb)
+    };
+    let found = tmdb.equivalent(&unlinked, french).await.unwrap().unwrap();
+    assert_eq!(found.id, "5");
+
+    let dune = |id: &str| MediaMatch {
+        id: id.into(),
+        kind: MediaKind::Movie,
+        title: "Dune".into(),
+        ..media(ProviderId::Tmdb)
+    };
+    let found = tvdb.equivalent(&dune("438631"), french).await.unwrap();
+    assert_eq!(found.unwrap().id, "2");
+    assert_eq!(tvdb.equivalent(&dune("7"), french).await, Ok(None));
+}
+
+#[tokio::test]
+async fn tmdb_links_its_episodes_to_tvdb() {
+    let server = MockServer::start().await;
+    let found = |show: u32| json!({ "show_id": show, "season_number": 2, "episode_number": 42 });
+    for (id, results) in [("500", vec![found(9), found(7)]), ("501", vec![found(9)])] {
+        Mock::given(path(format!("/find/{id}")))
+            .and(query_param("external_source", "tvdb_id"))
+            .respond_with(ok(json!({ "tv_episode_results": results })))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(path("/tv/7/season/2/episode/42/external_ids"))
+        .respond_with(ok(json!({ "tvdb_id": 500, "imdb_id": null })))
+        .mount(&server)
+        .await;
+    let (tmdb, work) = (tmdb(&server, Some("k")), media(ProviderId::Tmdb));
+    assert_eq!(tmdb.find_episode(&work, "500").await, Ok(Some((2, 42))));
+    assert_eq!(
+        tmdb.find_episode(&work, "501").await,
+        Ok(None),
+        "an episode of another series"
+    );
+    let episode = Episode {
+        season: 2,
+        number: 42,
+        absolute: None,
+        title: None,
+        id: None,
+        aired: None,
+    };
+    let id = tmdb.episode_tvdb_id(&work, &episode).await.unwrap();
+    assert_eq!(id.as_deref(), Some("500"));
 }

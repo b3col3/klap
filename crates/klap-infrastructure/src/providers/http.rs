@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use klap_application::ProviderError;
 use klap_domain::ProviderId;
-use reqwest::{Client, RequestBuilder, StatusCode, header::RETRY_AFTER};
+use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, header::RETRY_AFTER};
 use serde::de::DeserializeOwned;
 use tokio::{
     sync::Mutex,
@@ -59,6 +59,25 @@ impl Api {
         &self,
         request: RequestBuilder,
     ) -> Result<T, ProviderError> {
+        let response = self.send(request).await?;
+        response
+            .json()
+            .await
+            .map_err(|e| ProviderError::Invalid(self.provider, describe(&e.without_url())))
+    }
+
+    /// Page web et son adresse finale, après redirection.
+    pub async fn page(&self, request: RequestBuilder) -> Result<(Url, String), ProviderError> {
+        let response = self.send(request).await?;
+        let url = response.url().clone();
+        let text = response
+            .text()
+            .await
+            .map_err(|e| ProviderError::Network(self.provider, describe(&e.without_url())))?;
+        Ok((url, text))
+    }
+
+    async fn send(&self, request: RequestBuilder) -> Result<Response, ProviderError> {
         let provider = self.provider;
         // `without_url` : l'adresse peut contenir la clé API.
         let network = |e: HttpError| ProviderError::Network(provider, describe(&e.without_url()));
@@ -79,10 +98,7 @@ impl Api {
             };
             let status = response.status();
             if status.is_success() {
-                return response
-                    .json()
-                    .await
-                    .map_err(|e| ProviderError::Invalid(provider, describe(&e.without_url())));
+                return Ok(response);
             }
             let retryable = status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
             let wait = response

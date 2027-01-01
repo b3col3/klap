@@ -4,7 +4,8 @@ use std::{
     path::Path,
 };
 
-use klap_domain::{Language, Track, TrackKind};
+use klap_application::VideoContent;
+use klap_domain::{Language, Track, TrackKind, VideoTags, WORK_LEVEL};
 
 use super::{
     MAX_IN_MEMORY, Problem,
@@ -91,20 +92,150 @@ impl Segment {
 }
 
 /// Lit seulement les en-têtes : quelques kilo-octets, même pour un gros film.
-pub fn tracks(path: &Path) -> Result<Option<Vec<Track>>, Problem> {
+pub fn content(path: &Path) -> Result<Option<VideoContent>, Problem> {
     let Some(mut segment) = Segment::open(path)? else {
         return Ok(None);
     };
+    let mut content = VideoContent::default();
+    let mut tracks = None;
+    let mut elsewhere = None;
+    let mut tagged = false;
     let mut position = segment.start;
     while position < segment.end {
         let (header, data) = segment.header_at(position)?;
+        // Les métadonnées qui suivent les images se trouvent par le sommaire.
+        if header.id == id::CLUSTER && tracks.is_some() {
+            break;
+        }
         let size = header.size.ok_or(Problem::UnknownSize)?;
-        if header.id == id::TRACKS {
-            return parse_tracks(&segment.data_at(data, size)?).map(Some);
+        match header.id {
+            id::TRACKS => tracks = Some(parse_tracks(&segment.data_at(data, size)?)?),
+            id::INFO => content.tags.title = parse_title(&segment.data_at(data, size)?)?,
+            id::TAGS => {
+                tagged = true;
+                parse_tags(&segment.data_at(data, size)?, &mut content.tags)?;
+            }
+            id::SEEK_HEAD => {
+                let place = find_tags(&segment.data_at(data, size)?)?;
+                elsewhere = elsewhere.or(place);
+            }
+            _ => {}
         }
         position = data + size;
     }
-    Err(Problem::Damaged)
+    // Un sommaire faux ou absent n'empêche pas de lire les pistes : les
+    // métadonnées passent alors pour manquantes.
+    let place = elsewhere.and_then(|p| segment.start.checked_add(p));
+    if let Some(place) = place.filter(|p| !tagged && *p < segment.end)
+        && let Ok((header, data)) = segment.header_at(place)
+        && let (id::TAGS, Some(size)) = (header.id, header.size)
+        && let Ok(data) = segment.data_at(data, size)
+    {
+        let mut tags = content.tags.clone();
+        if parse_tags(&data, &mut tags).is_ok() {
+            content.tags = tags;
+        }
+    }
+    content.tracks = tracks.ok_or(Problem::Damaged)?;
+    Ok(Some(content))
+}
+
+/// Position des métadonnées d'après le sommaire.
+fn find_tags(data: &[u8]) -> Result<Option<u64>, Problem> {
+    for entry in children(data) {
+        let entry = entry?;
+        if entry.id != id::SEEK {
+            continue;
+        }
+        let (mut wanted, mut position) = (0, None);
+        for element in children(entry.data) {
+            let element = element?;
+            match element.id {
+                id::SEEK_ID => wanted = element.uint()?,
+                id::SEEK_POSITION => position = Some(element.uint()?),
+                _ => {}
+            }
+        }
+        if wanted == u64::from(id::TAGS) {
+            return Ok(position);
+        }
+    }
+    Ok(None)
+}
+
+pub fn parse_title(info: &[u8]) -> Result<Option<String>, Problem> {
+    for element in children(info) {
+        let element = element?;
+        if element.id == id::TITLE {
+            return Ok(Some(element.text()).filter(|t| !t.is_empty()));
+        }
+    }
+    Ok(None)
+}
+
+/// Étiquettes que Klap sait remplir, hors celles d'une piste ou d'un chapitre.
+pub fn parse_tags(data: &[u8], tags: &mut VideoTags) -> Result<(), Problem> {
+    for tag in children(data) {
+        let tag = tag?;
+        if tag.id != id::TAG {
+            continue;
+        }
+        let Some(level) = tag_level(tag.data)? else {
+            continue;
+        };
+        for element in children(tag.data) {
+            let element = element?;
+            if element.id == id::SIMPLE_TAG {
+                let (name, value) = simple_tag(element.data)?;
+                if VideoTags::is_managed(&name) {
+                    tags.values.entry((level, name)).or_insert(value);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Niveau d'une étiquette qui décrit toute la vidéo ; `None` pour les autres.
+pub fn tag_level(tag: &[u8]) -> Result<Option<u64>, Problem> {
+    let mut level = WORK_LEVEL;
+    for element in children(tag) {
+        let element = element?;
+        if element.id != id::TARGETS {
+            continue;
+        }
+        for target in children(element.data) {
+            let target = target?;
+            match target.id {
+                id::TAG_LEVEL => level = target.uint()?,
+                // Zéro désigne toute la vidéo.
+                id::TAG_TRACK_UID
+                | id::TAG_EDITION_UID
+                | id::TAG_CHAPTER_UID
+                | id::TAG_ATTACHMENT_UID
+                    if target.uint()? != 0 =>
+                {
+                    return Ok(None);
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(Some(level))
+}
+
+/// Nom et valeur d'une étiquette.
+pub fn simple_tag(data: &[u8]) -> Result<(String, String), Problem> {
+    let (mut name, mut value) = (String::new(), String::new());
+    for element in children(data) {
+        let element = element?;
+        match element.id {
+            id::TAG_NAME => name = element.text(),
+            id::TAG_STRING => value = element.text(),
+            _ => {}
+        }
+    }
+    Ok((name, value))
 }
 
 pub fn parse_tracks(data: &[u8]) -> Result<Vec<Track>, Problem> {

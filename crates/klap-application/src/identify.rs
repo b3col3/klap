@@ -3,7 +3,8 @@ use std::sync::Arc;
 use futures::{Stream, StreamExt, stream};
 use klap_domain::{
     Episode, EpisodeIssue, Identification, MediaKind, MediaMatch, ParsedName, ProviderId,
-    ReleaseInfo, Verdict, judge, normalize, rank, resolve_episodes, split_season_suffix,
+    ReleaseInfo, Verdict, counterpart, judge, normalize, rank, resolve_episodes,
+    split_season_suffix,
 };
 
 use crate::{EpisodeSource, MetadataProvider, ProviderError, SearchQuery, Settings};
@@ -23,7 +24,7 @@ pub enum ReviewReason {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    Matched(Identification),
+    Matched(Box<Identification>),
     /// L'utilisateur doit trancher.
     Review {
         reason: ReviewReason,
@@ -37,6 +38,12 @@ pub struct IdentifyRequest {
     pub parsed: ParsedName,
     /// Vrai si l'utilisateur a lui-même choisi le type.
     pub kind_locked: bool,
+    /// Source choisie pour ce fichier ; sinon, celle des réglages.
+    pub source: Option<EpisodeSource>,
+    /// Ce que le fichier était jusqu'ici. Si la même œuvre est choisie chez une
+    /// autre source, ses épisodes y sont retrouvés au lieu d'être relus dans le
+    /// nom : les saisons ne sont pas découpées partout pareil.
+    pub known: Option<Box<Identification>>,
 }
 
 #[derive(Clone)]
@@ -135,12 +142,32 @@ impl IdentifyMedia {
             }
         }
 
-        let source = self.providers.source(settings.source(parsed.kind));
-        let ranked =
+        let chosen = request.source;
+        let source = chosen.unwrap_or(settings.source(parsed.kind));
+        let source = self.providers.source(source);
+        let mut ranked =
             match search_titles(source, &parsed, &titles, request.kind_locked, settings).await {
                 Ok(ranked) => ranked,
                 Err(error) => return without_source(error, &parsed, anime, request.kind_locked),
             };
+
+        // Une « série » est souvent un anime nommé par son titre japonais, que
+        // la source trouve sans le montrer dans ses propres titres.
+        if judge(&ranked) == Verdict::Uncertain
+            && parsed.kind == MediaKind::Series
+            && !request.kind_locked
+            && ranked.iter().any(|(_, m)| m.kind == MediaKind::Anime)
+        {
+            match self.recognise_anime(&parsed, settings).await {
+                Ok(Some(found)) => {
+                    add_aliases(&mut titles, &found);
+                    let found = ranked.into_iter().map(|r| r.1).collect();
+                    ranked = rank(&parsed, &titles, found, false);
+                }
+                Ok(None) => {}
+                Err(error) => tracing::warn!(%error, "anime lookup failed"),
+            }
+        }
 
         let candidates = |ranked: Vec<(f64, MediaMatch)>| ranked.into_iter().map(|r| r.1).collect();
         match judge(&ranked) {
@@ -157,6 +184,8 @@ impl IdentifyMedia {
                 let request = IdentifyRequest {
                     parsed,
                     kind_locked: request.kind_locked,
+                    source: chosen,
+                    known: None,
                 };
                 match self.confirm(request, best, settings).await {
                     Outcome::Review { reason, .. } => Outcome::Review {
@@ -179,38 +208,152 @@ impl IdentifyMedia {
         let parsed = with_season_hint(request.parsed);
         let kind = effective_kind(parsed.kind, media.kind, request.kind_locked);
         if !kind.is_episodic() {
-            return Outcome::Matched(Identification {
+            return Outcome::Matched(Box::new(Identification {
                 media,
                 kind,
                 episodes: vec![],
-            });
+            }));
         }
 
         // AniList ne fournit pas les titres d'épisodes : les numéros lus suffisent.
         let resolved = if media.provider == ProviderId::AniList {
             numbered_episodes(&parsed).ok_or(EpisodeIssue::NoNumber)
         } else {
-            let known = self
-                .providers
-                .get(media.provider)
-                .episodes(&media, settings.title_language)
-                .await;
-            match known {
-                Ok(known) => resolve_episodes(&parsed, &known),
+            let source = self.providers.get(media.provider);
+            let language = settings.title_language;
+            let listed = match source.episodes(&media, language).await {
+                Ok(listed) => listed,
                 Err(error) => return Outcome::Failed(error),
+            };
+            let known = request.known.filter(|known| {
+                known.media.provider != ProviderId::AniList
+                    && !known.episodes.is_empty()
+                    && known.media.is_linked_to(&media)
+            });
+            let mut resolved = if let Some(known) = known {
+                match self.translate(&known, &media, &listed, settings).await {
+                    Ok(resolved) => resolved,
+                    Err(error) => return Outcome::Failed(error),
+                }
+            } else {
+                match resolve_episodes(&parsed, &listed) {
+                    Err(issue @ EpisodeIssue::NotFound { .. })
+                        if media.provider == ProviderId::Tmdb =>
+                    {
+                        self.through_tvdb(&parsed, &media, &listed, settings)
+                            .await
+                            .ok_or(issue)
+                    }
+                    resolved => resolved,
+                }
+            };
+            for episode in resolved.iter_mut().flatten() {
+                match source.episode_title(episode, language).await {
+                    Ok(title) => episode.title = title,
+                    Err(error) => return Outcome::Failed(error),
+                }
             }
+            resolved
         };
         match resolved {
-            Ok(episodes) => Outcome::Matched(Identification {
+            Ok(episodes) => Outcome::Matched(Box::new(Identification {
                 media,
                 kind,
                 episodes,
-            }),
+            })),
             Err(issue) => Outcome::Review {
                 reason: ReviewReason::Episode(issue),
                 candidates: vec![media],
             },
         }
+    }
+
+    /// Retrouve la même œuvre chez une autre source, par ses identifiants.
+    pub async fn switch_source(
+        &self,
+        media: &MediaMatch,
+        target: ProviderId,
+        settings: &Settings,
+    ) -> Result<Option<MediaMatch>, ProviderError> {
+        let mut media = media.clone();
+        media.links = self.providers.get(media.provider).links(&media).await?;
+        let found = self
+            .providers
+            .get(target)
+            .equivalent(&media, settings.title_language)
+            .await?;
+        Ok(found.map(|mut found| {
+            found.links = found.known_links().or(media.known_links());
+            found
+        }))
+    }
+
+    /// Retrouve des épisodes déjà reconnus dans la liste d'une autre source.
+    async fn translate(
+        &self,
+        known: &Identification,
+        media: &MediaMatch,
+        listed: &[Episode],
+        settings: &Settings,
+    ) -> Result<Result<Vec<Episode>, EpisodeIssue>, ProviderError> {
+        let from = self.providers.get(known.media.provider);
+        let to = self.providers.get(media.provider);
+        let siblings = from.episodes(&known.media, settings.title_language).await?;
+        let mut found = Vec::new();
+        for episode in &known.episodes {
+            let mut same = None;
+            if let Some(id) = from.episode_tvdb_id(&known.media, episode).await? {
+                same = listed.iter().find(|e| e.id.as_ref() == Some(&id));
+                if same.is_none()
+                    && let Some(numbers) = to.find_episode(media, &id).await?
+                {
+                    same = listed.iter().find(|e| (e.season, e.number) == numbers);
+                }
+            }
+            match same.or_else(|| counterpart(episode, &siblings, listed)) {
+                Some(episode) => found.push(episode.clone()),
+                None => {
+                    return Ok(Err(EpisodeIssue::NotFound {
+                        season: Some(episode.season),
+                        number: episode.number,
+                    }));
+                }
+            }
+        }
+        Ok(Ok(found))
+    }
+
+    /// Numéro inconnu de TMDB : le fichier suit peut-être le découpage de TVDB.
+    /// Une panne ne change rien au diagnostic, l'épisode reste introuvable.
+    async fn through_tvdb(
+        &self,
+        parsed: &ParsedName,
+        media: &MediaMatch,
+        listed: &[Episode],
+        settings: &Settings,
+    ) -> Option<Vec<Episode>> {
+        let attempt = async {
+            let linked = self.switch_source(media, ProviderId::Tvdb, settings);
+            let Some(tvdb) = linked.await? else {
+                return Ok(None);
+            };
+            let source = self.providers.get(ProviderId::Tvdb);
+            let theirs = source.episodes(&tvdb, settings.title_language).await?;
+            let Ok(episodes) = resolve_episodes(parsed, &theirs) else {
+                return Ok(None);
+            };
+            let known = Identification {
+                kind: tvdb.kind,
+                media: tvdb,
+                episodes,
+            };
+            let found = self.translate(&known, media, listed, settings).await?;
+            Ok::<_, ProviderError>(found.ok())
+        };
+        attempt.await.unwrap_or_else(|error| {
+            tracing::warn!(%error, "episode not found through TVDB");
+            None
+        })
     }
 
     /// Recherche libre, lancée depuis le panneau de détail.
@@ -219,6 +362,7 @@ impl IdentifyMedia {
         title: &str,
         kind: MediaKind,
         kind_locked: bool,
+        source: ProviderId,
         settings: &Settings,
     ) -> Result<Vec<MediaMatch>, ProviderError> {
         let query = SearchQuery {
@@ -228,8 +372,7 @@ impl IdentifyMedia {
             language: settings.title_language,
             anime_only: kind_locked && kind == MediaKind::Anime,
         };
-        let source = self.providers.source(settings.source(kind));
-        let found = match source.search(&query).await {
+        let found = match self.providers.get(source).search(&query).await {
             Err(ProviderError::MissingKey(_)) if kind == MediaKind::Anime => {
                 self.providers.anilist.search(&query).await
             }
@@ -348,11 +491,11 @@ fn without_source(
     match (&error, anime, numbered_episodes(parsed)) {
         (ProviderError::MissingKey(_), Some(mut media), Some(episodes)) => {
             media.title = split_season_suffix(&media.title).0;
-            Outcome::Matched(Identification {
+            Outcome::Matched(Box::new(Identification {
                 kind: effective_kind(parsed.kind, media.kind, kind_locked),
                 media,
                 episodes,
-            })
+            }))
         }
         _ => Outcome::Failed(error),
     }
@@ -369,6 +512,8 @@ fn numbered_episodes(parsed: &ParsedName) -> Option<Vec<Episode>> {
                 number,
                 absolute: None,
                 title: None,
+                id: None,
+                aired: None,
             })
             .collect()
     })
@@ -394,6 +539,8 @@ mod tests {
         episodes: Vec<Episode>,
         error: Option<ProviderError>,
         calls: Arc<AtomicUsize>,
+        /// Identifiant TVDB d'un épisode et ses numéros chez cette source.
+        linked: Vec<(&'static str, (u32, u32))>,
     }
 
     #[async_trait]
@@ -421,6 +568,33 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(self.episodes.clone())
         }
+
+        async fn equivalent(
+            &self,
+            media: &MediaMatch,
+            _: TitleLanguage,
+        ) -> Result<Option<MediaMatch>, ProviderError> {
+            Ok(self.media.iter().find(|m| m.title == media.title).cloned())
+        }
+
+        async fn episode_tvdb_id(
+            &self,
+            _: &MediaMatch,
+            episode: &Episode,
+        ) -> Result<Option<String>, ProviderError> {
+            let numbers = (episode.season, episode.number);
+            let linked = self.linked.iter().find(|(_, n)| *n == numbers);
+            Ok(episode.id.clone().or(linked.map(|(id, _)| (*id).into())))
+        }
+
+        async fn find_episode(
+            &self,
+            _: &MediaMatch,
+            tvdb_id: &str,
+        ) -> Result<Option<(u32, u32)>, ProviderError> {
+            let linked = self.linked.iter().find(|(id, _)| *id == tvdb_id);
+            Ok(linked.map(|(_, numbers)| *numbers))
+        }
     }
 
     #[derive(Default)]
@@ -446,6 +620,7 @@ mod tests {
             year: None,
             overview: None,
             poster_url: None,
+            links: klap_domain::Links::default(),
         }
     }
 
@@ -457,6 +632,8 @@ mod tests {
                 number,
                 absolute: None,
                 title: Some(format!("{season}x{number}")),
+                id: None,
+                aired: None,
             })
             .collect();
         Fake {
@@ -465,6 +642,7 @@ mod tests {
             episodes,
             error: None,
             calls: Arc::default(),
+            linked: vec![],
         }
     }
 
@@ -487,6 +665,8 @@ mod tests {
                 release: ReleaseInfo::default(),
             },
             kind_locked: false,
+            source: None,
+            known: None,
         }
     }
 
@@ -669,7 +849,13 @@ mod tests {
             fake(ProviderId::AniList, vec![]),
         );
         let found = app
-            .search_manually(" dune ", MediaKind::Movie, true, &Settings::default())
+            .search_manually(
+                " dune ",
+                MediaKind::Movie,
+                true,
+                ProviderId::Tmdb,
+                &Settings::default(),
+            )
             .await
             .unwrap();
         assert_eq!(found[0].title, "Dune");
@@ -711,5 +897,168 @@ mod tests {
             }
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Bleach : la saison 17 de TVDB est la saison 2 de TMDB.
+    fn bleach() -> IdentifyMedia {
+        let episode = |season, number, id: Option<&str>, date: &str| Episode {
+            season,
+            number,
+            absolute: None,
+            title: Some(format!("{season}x{number}")),
+            id: id.map(Into::into),
+            aired: Some(date.into()),
+        };
+        let source = |id, episodes, linked| Fake {
+            episodes,
+            linked,
+            ..fake(id, vec![media(id, "Bleach", &[], MediaKind::Anime)])
+        };
+        let tmdb = vec![
+            episode(1, 1, None, "2004-10-05"),
+            episode(1, 2, None, "2005-03-01"),
+            episode(2, 1, None, "2022-10-11"),
+            episode(2, 2, None, "2022-10-18"),
+            episode(2, 3, None, "2022-10-25"),
+        ];
+        let tvdb = vec![
+            episode(1, 1, Some("a"), "2004-10-05"),
+            episode(2, 1, Some("b"), "2005-03-01"),
+            // Dates décalées : seul l'identifiant relie ces deux épisodes.
+            episode(17, 1, Some("c"), "2022-10-10"),
+            episode(17, 2, Some("d"), "2022-10-18"),
+            episode(17, 3, Some("e"), "2022-10-24"),
+        ];
+        IdentifyMedia::new(Providers {
+            tmdb: Arc::new(source(ProviderId::Tmdb, tmdb, vec![("c", (2, 1))])),
+            tvdb: Arc::new(source(ProviderId::Tvdb, tvdb, vec![])),
+            anilist: Arc::new(fake(ProviderId::AniList, vec![])),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_number_unknown_to_tmdb_is_looked_up_through_tvdb() {
+        let (app, settings) = (bleach(), Settings::default());
+        let find = async |season, number| {
+            let request = request(MediaKind::Series, "Bleach", Some(season), number);
+            app.identify(request, &settings).await
+        };
+        let found = |outcome| {
+            let (title, _, season, number) = matched(outcome);
+            (title, season, number)
+        };
+        assert_eq!(found(find(17, 1).await), ("Bleach".into(), 2, 1), "by id");
+        assert_eq!(found(find(17, 2).await), ("Bleach".into(), 2, 2), "by date");
+        for (season, number) in [(17, 3), (17, 9), (5, 1)] {
+            assert!(
+                matches!(
+                    find(season, number).await,
+                    Outcome::Review {
+                        reason: ReviewReason::Episode(EpisodeIssue::NotFound { .. }),
+                        ..
+                    }
+                ),
+                "{season}x{number}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn changing_source_keeps_the_same_episode() {
+        let (app, settings) = (bleach(), Settings::default());
+        // « S02E01 » existe des deux côtés, mais désigne deux épisodes.
+        for (from, to, start, expected) in [
+            (ProviderId::Tvdb, ProviderId::Tmdb, (2, 1), (1, 2)),
+            (ProviderId::Tvdb, ProviderId::Tmdb, (17, 1), (2, 1)),
+            (ProviderId::Tmdb, ProviderId::Tvdb, (2, 1), (17, 1)),
+            (ProviderId::Tmdb, ProviderId::Tvdb, (2, 2), (17, 2)),
+        ] {
+            let mut request = request(MediaKind::Anime, "Bleach", Some(start.0), start.1);
+            let work = media(from, "Bleach", &[], MediaKind::Anime);
+            let known = app.confirm(request.clone(), work.clone(), &settings).await;
+            let Outcome::Matched(known) = known else {
+                panic!("{known:?}")
+            };
+            request.known = Some(known);
+            let other = app.switch_source(&work, to, &settings).await;
+            let outcome = app.confirm(request, other.unwrap().unwrap(), &settings);
+            let (_, _, season, number) = matched(outcome.await);
+            assert_eq!((season, number), expected, "{from} {start:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_series_known_by_its_japanese_title_is_confirmed_by_anilist() {
+        // La source trouve l'œuvre par un titre qu'elle ne montre pas.
+        struct Hidden(Fake);
+        #[async_trait]
+        impl MetadataProvider for Hidden {
+            fn id(&self) -> ProviderId {
+                self.0.id
+            }
+            async fn search(&self, _: &SearchQuery) -> Result<Vec<MediaMatch>, ProviderError> {
+                Ok(self.0.media.clone())
+            }
+            async fn episodes(
+                &self,
+                media: &MediaMatch,
+                language: TitleLanguage,
+            ) -> Result<Vec<Episode>, ProviderError> {
+                self.0.episodes(media, language).await
+            }
+        }
+        let youjo = |error: Option<ProviderError>| {
+            let tanya =
+                |provider, title: &str| media(provider, title, &["幼女戦記"], MediaKind::Anime);
+            let tmdb = vec![tanya(ProviderId::Tmdb, "Saga of Tanya the Evil")];
+            let anilist = Fake {
+                error,
+                ..fake(
+                    ProviderId::AniList,
+                    vec![tanya(ProviderId::AniList, "Youjo Senki")],
+                )
+            };
+            let calls = anilist.calls.clone();
+            let app = IdentifyMedia::new(Providers {
+                tmdb: Arc::new(Hidden(fake(ProviderId::Tmdb, tmdb))),
+                tvdb: Arc::new(fake(ProviderId::Tvdb, vec![])),
+                anilist: Arc::new(anilist),
+            });
+            (app, calls)
+        };
+        let settings = Settings::default();
+        let file = |title| request(MediaKind::Series, title, Some(2), 4);
+        let uncertain = |outcome| {
+            matches!(
+                outcome,
+                Outcome::Review { reason: ReviewReason::Uncertain, candidates }
+                    if candidates.len() == 1
+            )
+        };
+
+        let (app, calls) = youjo(None);
+        assert_eq!(
+            matched(app.identify(file("Youjo Senki"), &settings).await),
+            ("Saga of Tanya the Evil".into(), MediaKind::Anime, 2, 4)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(uncertain(app.identify(file("Dreamland"), &settings).await));
+
+        let (app, calls) = youjo(None);
+        matched(
+            app.identify(file("Saga of Tanya the Evil"), &settings)
+                .await,
+        );
+        let locked = IdentifyRequest {
+            kind_locked: true,
+            ..file("Youjo Senki")
+        };
+        assert!(uncertain(app.identify(locked, &settings).await));
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "not needed or not wanted");
+
+        let (app, _) = youjo(Some(ProviderError::RateLimited(ProviderId::AniList)));
+        assert!(uncertain(
+            app.identify(file("Youjo Senki"), &settings).await
+        ));
     }
 }

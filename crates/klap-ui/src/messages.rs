@@ -53,7 +53,9 @@ pub fn explanation(row: &Row, cx: &App) -> Option<SharedString> {
                     "conflict-exists",
                     &[("path", text(path.display()))],
                 )),
-                PlanStatus::Ready | PlanStatus::Unchanged => None,
+                PlanStatus::Ready | PlanStatus::Unchanged => {
+                    row.new_tags().map(|_| tr(cx, "detail-tags"))
+                }
             },
         },
         RowState::Waiting | RowState::Searching => None,

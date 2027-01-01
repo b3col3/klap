@@ -5,7 +5,7 @@ use std::{
 
 use async_trait::async_trait;
 use futures::lock::Mutex as AsyncMutex;
-use klap_domain::{Episode, MediaMatch, ProviderId, normalize};
+use klap_domain::{Episode, Links, MediaMatch, ProviderId, normalize};
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{MetadataCache, MetadataProvider, ProviderError, SearchQuery, TitleLanguage};
@@ -67,7 +67,7 @@ impl<P: MetadataProvider> MetadataProvider for CachedProvider<P> {
 
     async fn search(&self, query: &SearchQuery) -> Result<Vec<MediaMatch>, ProviderError> {
         let key = format!(
-            "search2|{:?}|{:?}|{}|{:?}|{:?}|{}",
+            "search3|{:?}|{:?}|{}|{:?}|{:?}|{}",
             self.id(),
             query.kind,
             query.anime_only,
@@ -83,8 +83,73 @@ impl<P: MetadataProvider> MetadataProvider for CachedProvider<P> {
         media: &MediaMatch,
         language: TitleLanguage,
     ) -> Result<Vec<Episode>, ProviderError> {
-        let key = format!("episodes|{:?}|{language:?}|{}", self.id(), media.id);
+        let key = format!("episodes3|{:?}|{language:?}|{}", self.id(), media.id);
         self.through(key, self.inner.episodes(media, language))
+            .await
+    }
+
+    async fn episode_title(
+        &self,
+        episode: &Episode,
+        language: TitleLanguage,
+    ) -> Result<Option<String>, ProviderError> {
+        // Sans identifiant, le titre est déjà le bon : aucun appel à éviter.
+        let Some(id) = &episode.id else {
+            return self.inner.episode_title(episode, language).await;
+        };
+        let key = format!("title|{:?}|{language:?}|{id}", self.id());
+        self.through(key, self.inner.episode_title(episode, language))
+            .await
+    }
+
+    async fn links(&self, media: &MediaMatch) -> Result<Links, ProviderError> {
+        let key = format!("links|{:?}|{:?}|{}", self.id(), media.kind, media.id);
+        self.through(key, self.inner.links(media)).await
+    }
+
+    async fn equivalent(
+        &self,
+        media: &MediaMatch,
+        language: TitleLanguage,
+    ) -> Result<Option<MediaMatch>, ProviderError> {
+        let key = format!(
+            "equivalent|{:?}|{language:?}|{:?}|{:?}|{}",
+            self.id(),
+            media.provider,
+            media.kind,
+            media.id
+        );
+        self.through(key, self.inner.equivalent(media, language))
+            .await
+    }
+
+    async fn episode_tvdb_id(
+        &self,
+        media: &MediaMatch,
+        episode: &Episode,
+    ) -> Result<Option<String>, ProviderError> {
+        // TVDB donne déjà l'identifiant dans sa liste.
+        if episode.id.is_some() {
+            return Ok(episode.id.clone());
+        }
+        let key = format!(
+            "episode-id|{:?}|{}|{}|{}",
+            self.id(),
+            media.id,
+            episode.season,
+            episode.number
+        );
+        self.through(key, self.inner.episode_tvdb_id(media, episode))
+            .await
+    }
+
+    async fn find_episode(
+        &self,
+        media: &MediaMatch,
+        tvdb_id: &str,
+    ) -> Result<Option<(u32, u32)>, ProviderError> {
+        let key = format!("find-episode|{:?}|{}|{tvdb_id}", self.id(), media.id);
+        self.through(key, self.inner.find_episode(media, tvdb_id))
             .await
     }
 }

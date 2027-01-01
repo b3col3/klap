@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use klap_application::{MetadataProvider, ProviderError, SearchQuery, TitleLanguage};
-use klap_domain::{Episode, MediaKind, MediaMatch, ProviderId};
+use klap_domain::{Episode, Links, MediaKind, MediaMatch, ProviderId};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::json;
@@ -113,6 +113,7 @@ fn to_match(media: Media) -> Option<MediaMatch> {
         year: media.start_date.and_then(|d| d.year),
         overview: non_empty(media.description.map(|d| strip_tags(&d))),
         poster_url: media.cover_image.and_then(|c| c.large),
+        links: Links::default(),
     })
 }
 

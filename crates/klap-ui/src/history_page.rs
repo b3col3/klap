@@ -2,7 +2,7 @@ use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _,
     component::{
-        ActiveTheme as _, IconName, Sizable as _, StyledExt as _,
+        ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _,
         button::Button,
         empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
         h_flex,
@@ -56,7 +56,10 @@ impl KlapApp {
                 .into_any_element();
         }
         let can_undo = self.batches.iter().any(Batch::can_undo);
-        let cards: Vec<_> = batches.iter().map(|b| render_batch(b, cx)).collect();
+        let cards: Vec<_> = batches
+            .iter()
+            .map(|b| render_batch(b, self.is_moving(), cx))
+            .collect();
         v_flex()
             .id("history")
             .size_full()
@@ -88,8 +91,8 @@ impl KlapApp {
     }
 }
 
-fn render_batch(batch: &Batch, cx: &Context<KlapApp>) -> AnyElement {
-    let moves = batch.net_moves();
+fn render_batch(batch: &Batch, busy: bool, cx: &mut Context<KlapApp>) -> AnyElement {
+    let (id, moves) = (batch.id, batch.moves());
     let name = |path: &std::path::Path| {
         path.file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -118,20 +121,35 @@ fn render_batch(batch: &Batch, cx: &Context<KlapApp>) -> AnyElement {
                 .gap_3()
                 .items_center()
                 .child(div().font_semibold().child(date(batch.id)))
-                .when(!batch.undone, |this| {
-                    this.child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(tr_with(
-                                cx,
-                                "history-count",
-                                &[("count", count(moves.len()))],
-                            )),
-                    )
-                })
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(tr_with(
+                            cx,
+                            "history-count",
+                            &[("count", count(moves.len()))],
+                        )),
+                )
                 .when(batch.undone, |this| {
-                    this.child(Tag::secondary().small().child(tr(cx, "history-undone")))
+                    let state = if batch.redone {
+                        "history-redone"
+                    } else {
+                        "history-undone"
+                    };
+                    this.child(Tag::secondary().small().child(tr(cx, state)))
+                })
+                .when(batch.can_redo(), |this| {
+                    this.child(div().flex_1()).child(
+                        Button::new(("redo", id))
+                            .small()
+                            .icon(IconName::Redo2)
+                            .label(tr(cx, "history-redo"))
+                            .disabled(busy)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.redo(id, window, cx);
+                            })),
+                    )
                 }),
         )
         .children(lines)

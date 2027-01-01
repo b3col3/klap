@@ -16,7 +16,9 @@ impl TomlSettings {
 impl SettingsStore for TomlSettings {
     fn load(&self) -> Result<Settings, PortError> {
         match fs::read_to_string(&self.path) {
-            Ok(text) => toml::from_str(&text).map_err(PortError::new),
+            Ok(text) => toml::from_str(&text)
+                .map(Settings::upgrade)
+                .map_err(PortError::new),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Settings::default()),
             Err(e) => Err(PortError::new(e)),
         }
@@ -56,6 +58,10 @@ mod tests {
 
         fs::write(&store.path, "organize = false").unwrap();
         assert!(!store.load().unwrap().organize);
+        // Un fichier de la première version, sans numéro.
+        let old = "movie_template = \"{title}< ({year})>/{title}< ({year})>\"";
+        fs::write(&store.path, old).unwrap();
+        assert_eq!(store.load().unwrap(), Settings::default());
         fs::write(&store.path, "organize = ").unwrap();
         assert!(store.load().is_err());
     }

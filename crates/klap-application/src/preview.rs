@@ -46,14 +46,16 @@ impl BuildRenamePlan {
         scanned_root: &Path,
         settings: &Settings,
     ) -> Preview {
-        let root = settings
-            .organize
-            .then(|| settings.library_root.as_deref().unwrap_or(scanned_root));
+        let roots = MediaKind::ALL.map(|kind| (kind, settings.root_for(kind, scanned_root)));
         let templates = MediaKind::ALL.map(|kind| (kind, settings.template(kind)));
 
         let mut requests = Vec::new();
         let mut issues = Vec::new();
         for input in inputs {
+            let root = roots
+                .iter()
+                .find(|(kind, _)| settings.organize && *kind == input.identification.kind)
+                .map(|(_, root)| root.as_path());
             match destination(&input, &templates, root) {
                 Ok(destination) => requests.push(PlanRequest {
                     file: input.file.clone(),
@@ -111,6 +113,8 @@ pub fn sample_name(source: &str, kind: MediaKind, organize: bool) -> Result<Stri
             number: 3,
             absolute: Some(28),
             title: Some("Fantômes".into()),
+            id: None,
+            aired: None,
         }],
     };
     let identification = Identification {
@@ -124,6 +128,7 @@ pub fn sample_name(source: &str, kind: MediaKind, organize: bool) -> Result<Stri
             year: Some(year),
             overview: None,
             poster_url: None,
+            links: klap_domain::Links::default(),
         },
         kind,
         episodes,

@@ -34,11 +34,11 @@ mod screens {
     };
     use klap_application::{
         AppMenu, ApplyRenamePlan, BuildRenamePlan, IdentifyMedia, ImageFetcher, MenuState,
-        MetadataProvider, PortError, ProcessVideos, ProviderError, Providers, ScanLibrary,
-        SearchQuery, SecretKey, SecretStore, Settings, SettingsStore, ThemeChoice, TitleLanguage,
-        TrackReader, TrackWriter, Trash, UndoRename,
+        MetadataProvider, Originals, PortError, ProcessVideos, ProviderError, Providers,
+        RedoRename, ScanLibrary, SearchQuery, SecretKey, SecretStore, Settings, SettingsStore,
+        ThemeChoice, TitleLanguage, TrackReader, TrackWriter, Trash, UndoRename,
     };
-    use klap_domain::{Episode, Language, MediaKind, MediaMatch, ProviderId, TrackEdit};
+    use klap_domain::{Episode, Language, MediaKind, MediaMatch, ProviderId, TrackEdit, VideoTags};
     use klap_infrastructure::{DiskMover, DiskScanner, FileJournal, HunchParser, Matroska};
     use klap_ui::{KlapApp, Services};
 
@@ -83,7 +83,8 @@ mod screens {
                  du panneau et reste lisible, puis se coupe proprement après quelques lignes."
                     .into(),
             ),
-            poster_url: None,
+            poster_url: (title == "Shameless").then(|| "affiche".into()),
+            links: klap_domain::Links::default(),
         }
     }
 
@@ -129,8 +130,23 @@ mod screens {
                     number,
                     absolute: None,
                     title: Some(format!("Titre de l'épisode {number}")),
+                    id: None,
+                    aired: None,
                 })
                 .collect())
+        }
+
+        /// Seule la série « Dark » existe dans les deux catalogues.
+        async fn equivalent(
+            &self,
+            work: &MediaMatch,
+            _: TitleLanguage,
+        ) -> Result<Option<MediaMatch>, ProviderError> {
+            let found = MediaMatch {
+                provider: self.0,
+                ..work.clone()
+            };
+            Ok(Some(found).filter(|m| m.title == "Dark"))
         }
     }
 
@@ -162,7 +178,7 @@ mod screens {
     #[async_trait]
     impl ImageFetcher for NoImage {
         async fn fetch(&self, _: &str) -> Option<Vec<u8>> {
-            None
+            Some(include_bytes!("../../../packaging/icon-256.png").to_vec())
         }
     }
 
@@ -178,6 +194,7 @@ mod screens {
             source: &Path,
             output: &Path,
             edit: &TrackEdit,
+            tags: Option<&VideoTags>,
             progress: &dyn Fn(f32) -> bool,
         ) -> Result<(), PortError> {
             while self.hold.load(Ordering::Relaxed) {
@@ -186,7 +203,7 @@ mod screens {
                 }
                 thread::sleep(Duration::from_millis(5));
             }
-            Matroska.write(source, output, edit, progress)
+            Matroska.write(source, output, edit, tags, progress)
         }
         fn discard(&self, output: &Path) {
             Matroska.discard(output);
@@ -200,6 +217,9 @@ mod screens {
         fn send(&self, path: &Path) -> Result<(), PortError> {
             fs::create_dir_all(&self.0).unwrap();
             fs::rename(path, self.0.join(path.file_name().unwrap())).map_err(PortError::new)
+        }
+        fn delete(&self, path: &Path) -> Result<(), PortError> {
+            fs::remove_file(path).map_err(PortError::new)
         }
     }
 
@@ -271,7 +291,8 @@ mod screens {
                     Arc::new(Bin(data.join("corbeille"))),
                     ApplyRenamePlan::new(mover.clone(), journal.clone()),
                 ),
-                undo: UndoRename::new(mover, journal.clone()),
+                undo: UndoRename::new(mover.clone(), journal.clone()),
+                redo: RedoRename::new(mover, journal.clone()),
                 journal,
                 settings: settings.clone(),
                 secrets: Arc::new(NoSecret),
@@ -318,21 +339,24 @@ mod screens {
             result
         }
 
-        fn click(&mut self, id: &'static str) {
+        fn click(&mut self, id: impl Into<gpui_kit::ElementId>) {
+            let id = id.into();
             self.update(|window, cx| window.click(id, cx));
         }
 
         /// Fait défiler le panneau situé à l'abscisse `x` jusqu'à l'élément, puis
         /// clique dessus.
-        fn click_in(&mut self, x: f32, id: &'static str) {
+        fn click_in(&mut self, x: f32, id: impl Into<gpui_kit::ElementId>) {
+            let id = id.into();
             for step in 0..80 {
                 let shown = self.update(|window, _| {
-                    window.find(id).visible()
-                        && window.find(id).bounds().bottom()
+                    window.find(id.clone()).visible()
+                        && window.find(id.clone()).bounds().bottom()
                             < window.viewport_size().height - px(8.)
                 });
                 if shown {
-                    return self.click(id);
+                    self.update(|window, cx| window.click(id, cx));
+                    return;
                 }
                 // Vers le bas, puis en remontant si l'élément est plus haut.
                 let distance = if step < 40 { -100. } else { 100. };
@@ -356,7 +380,13 @@ mod screens {
                     );
                 });
             }
-            panic!("{id} cannot be reached");
+            panic!("{id:?} cannot be reached");
+        }
+
+        /// Onglet du panneau de détail : 0 pour la recherche, 1 pour les pistes.
+        fn open_tab(&mut self, tab: usize) {
+            self.update(|window, cx| window.within("detail-tabs").click(tab, cx));
+            self.settle(50);
         }
 
         fn press(&mut self, key: &str) {
@@ -377,7 +407,7 @@ mod screens {
 
         /// Retient une proposition du panneau de détail.
         fn choose(&mut self, proposal: usize) {
-            self.update(|window, cx| window.click(("choose", proposal), cx));
+            self.click_in(DETAIL, ("choose", proposal));
             self.settle(300);
             self.wait_enabled("rename");
         }
@@ -461,6 +491,22 @@ mod screens {
         // Ligne 0 : Arcane. Ligne 1 : la série Dark, suivie de ses épisodes.
         s.select(2);
         s.capture("detail");
+        let provider = |s: &mut Session| {
+            let app = s.app.clone();
+            s.update(|_, cx| app.read(cx).current_provider(cx))
+        };
+        assert_eq!(provider(&mut s), Some(ProviderId::Tmdb));
+        s.click_in(DETAIL, "switch-source");
+        s.settle(400);
+        assert_eq!(provider(&mut s), Some(ProviderId::Tvdb));
+        s.capture("source-tvdb");
+        // Arcane n'a pas d'équivalent : son choix est conservé.
+        s.select(0);
+        s.click_in(DETAIL, "switch-source");
+        s.settle(400);
+        assert_eq!(provider(&mut s), Some(ProviderId::Tmdb));
+        s.capture("source-sans-lien");
+        s.select(2);
 
         s.click("organize");
         assert!(!s.settings.load().unwrap().organize);
@@ -476,7 +522,31 @@ mod screens {
         s.select(0);
         assert!(!s.shows("whole-series"));
         s.capture("serie");
-        s.choose(0);
+        // La fiche : ouvrir, fermer au clavier, rouvrir, choisir.
+        s.click_in(DETAIL, ("sheet", 0_usize));
+        s.settle(500);
+        s.capture("fiche");
+        assert!(s.shows("sheet-choose"));
+        s.press("escape");
+        s.settle(500);
+        assert!(!s.shows("sheet-choose"), "escape closes the sheet");
+        assert_eq!(provider(&mut s), None, "looking is not choosing");
+        s.click_in(DETAIL, ("sheet", 0_usize));
+        s.settle(500);
+        s.click("sheet-choose");
+        s.settle(500);
+        s.navigate("nav-all");
+        s.wait_enabled("rename");
+        assert_eq!(provider(&mut s), Some(ProviderId::Tmdb));
+        assert!(!s.shows("sheet-choose"));
+        s.click_in(DETAIL, ("sheet", 0_usize));
+        s.settle(500);
+        assert!(
+            s.shows("sheet-close") && !s.shows("sheet-choose"),
+            "already chosen"
+        );
+        s.click("sheet-close");
+        s.settle(500);
         s.navigate("nav-all");
         s.capture("serie-choisie");
 
@@ -511,11 +581,11 @@ mod screens {
         let focused = s.update(|window, _| window.find("ok").focused());
         assert_eq!(focused, Some(true), "tab goes from cancel to rename");
         s.press("enter");
-        let renamed = root.join("Matrix (1999)/Matrix (1999).mkv");
+        let renamed = root.join("Films/Matrix (1999).mkv");
         s.wait("rename", || renamed.exists());
-        assert!(root.join("Dune (2021)/Dune (2021).fr.srt").exists());
+        assert!(root.join("Films/Dune (2021).fr.srt").exists());
         assert!(
-            root.join("Frieren/Saison 01/Frieren - S01E12 - Titre de l'épisode 12.mkv")
+            root.join("Animes/Frieren/Saison 01/Frieren - S01-E12 - Titre de l'épisode 12.mkv")
                 .exists()
         );
         assert!(
@@ -523,8 +593,12 @@ mod screens {
             "doubtful files stay put"
         );
         let episode = |series: &str, n: u32| {
-            let name = format!("{series} - S01E{n:02} - Titre de l'épisode {n}.mkv");
-            root.join(series).join("Saison 01").join(name).exists()
+            let name = format!("{series} - S01-E{n:02} - Titre de l'épisode {n}.mkv");
+            root.join("Séries")
+                .join(series)
+                .join("Saison 01")
+                .join(name)
+                .exists()
         };
         assert!(episode("Shameless", 1) && episode("Shameless", 2));
         assert!(episode("Shameless US", 3), "the exception is kept");
@@ -541,10 +615,34 @@ mod screens {
         }
         assert!(!renamed.parent().unwrap().exists());
         s.capture("annule");
+        let batch = |s: &mut Session| {
+            let app = s.app.clone();
+            s.update(|_, cx| app.read(cx).last_batch())
+        };
+        let undone = batch(&mut s).unwrap();
+        s.click(("redo", undone));
+        s.wait("redo", || renamed.exists());
+        assert!(!original.exists() && episode("Shameless US", 3));
+        s.capture("retabli");
+        assert_ne!(batch(&mut s), Some(undone), "a new batch, to undo again");
+        s.click("undo-last");
+        s.wait("undo again", || original.exists());
+        for name in FILES {
+            assert_eq!(fs::read_to_string(root.join(name)).unwrap(), name);
+        }
 
         s.navigate("nav-settings");
         s.capture("reglages");
-        s.settings.0.lock().unwrap().theme = ThemeChoice::Dark;
+        s.click_in(SETTINGS, "write-tags");
+        assert!(!s.settings.load().unwrap().write_tags);
+        s.click_in(SETTINGS, "write-tags");
+        s.capture("reglages-dossiers");
+        {
+            let mut settings = s.settings.0.lock().unwrap();
+            settings.theme = ThemeChoice::Dark;
+            // Deux films du même nom se distinguent par leur année.
+            settings.movie_template = "{title}< ({year})>".into();
+        }
         let mut s = Session::open(&runtime, dir.path(), &s.settings);
         s.navigate("nav-settings");
         s.capture("reglages-sombre");
@@ -600,7 +698,7 @@ mod screens {
         s.click("rename");
         s.settle(500);
         s.click("ok");
-        let film = |year: u32| root.join(format!("Dune ({year})/Dune ({year}).mkv"));
+        let film = |year: u32| root.join(format!("Dune ({year}).mkv"));
         s.wait("films", || film(2021).exists() && film(1984).exists());
         assert_eq!(fs::read_to_string(film(2021)).unwrap(), "Dune 01.mkv");
     }
@@ -708,7 +806,7 @@ mod screens {
 
     /// Langues des pistes d'une vidéo, `*` pour celles lancées par défaut.
     fn languages(path: &Path) -> String {
-        let tracks = Matroska.read(path).unwrap().unwrap();
+        let tracks = Matroska.read(path).unwrap().unwrap().tracks;
         let shown = tracks
             .iter()
             .map(|t| format!("{}{}", t.language.code(), if t.default { "*" } else { "" }));
@@ -727,7 +825,7 @@ mod screens {
             (17, "fre", "Complets"),
             (17, "eng", "SDH"),
         ];
-        let named = "Dark/Saison 01/Dark - S01E03 - Titre de l'épisode 3.mkv";
+        let named = "Séries/Dark/Saison 01/Dark - S01-E03 - Titre de l'épisode 3.mkv";
         fs::create_dir_all(root.join(named).parent().unwrap()).unwrap();
         for (name, content) in [
             ("dark.s01e01.mkv", video(&full)),
@@ -750,6 +848,7 @@ mod screens {
         s.settle(500);
         s.wait_enabled("rename");
         s.select(0);
+        s.open_tab(1);
         s.capture("pistes-serie");
 
         s.navigate("nav-settings");
@@ -813,7 +912,7 @@ mod screens {
         s.click("ok");
         let episode = |n: u32| {
             root.join(format!(
-                "Dark/Saison 01/Dark - S01E{n:02} - Titre de l'épisode {n}.mkv"
+                "Séries/Dark/Saison 01/Dark - S01-E{n:02} - Titre de l'épisode {n}.mkv"
             ))
         };
         s.wait("tracks", || episode(4).exists() && episode(1).exists());
@@ -825,10 +924,9 @@ mod screens {
             "already well named"
         );
         assert_eq!(languages(&episode(4)), "ja*", "a single track stays");
-        assert!(root.join("Matrix (1999)/Matrix (1999).avi").exists());
+        assert!(root.join("Films/Matrix (1999).avi").exists());
         let bin = dir.join("corbeille");
-        assert_eq!(fs::read_dir(&bin).unwrap().count(), 3);
-        assert_eq!(fs::read(bin.join("dark.s01e01.mkv")).unwrap(), video(&full));
+        assert!(!bin.exists() && !root.join("dark.s01e01.mkv").exists());
         assert_eq!(
             fs::read_dir(episode(1).parent().unwrap()).unwrap().count(),
             4
@@ -840,6 +938,25 @@ mod screens {
             "nothing more to do, the exception is kept"
         );
         s.capture("pistes-fini");
+
+        // Un épisode de plus, avec la corbeille cette fois.
+        s.navigate("nav-settings");
+        s.click_in(SETTINGS, "originals-trash");
+        s.settle(100);
+        s.capture("reglages-originaux");
+        assert_eq!(settings.load().unwrap().originals, Originals::Trash);
+        fs::write(root.join("dark.s01e05.mkv"), video(&full)).unwrap();
+        s.navigate("nav-all");
+        let (app, folder) = (s.app.clone(), root.clone());
+        s.update(|window, cx| app.update(cx, |app, cx| app.open_folder(folder, window, cx)));
+        s.settle(500);
+        s.wait_enabled("rename");
+        s.click("rename");
+        s.settle(500);
+        s.capture("corbeille-confirmation");
+        s.click("ok");
+        s.wait("trash", || episode(5).exists());
+        assert_eq!(fs::read(bin.join("dark.s01e05.mkv")).unwrap(), video(&full));
     }
 
     /// Un dossier de 10 000 vidéos doit rester fluide.

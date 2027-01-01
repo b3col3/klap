@@ -9,6 +9,7 @@ mod library;
 mod messages;
 mod services;
 mod settings_page;
+mod sheet;
 mod tracks_panel;
 
 use gpui_kit::{

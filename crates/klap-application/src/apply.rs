@@ -5,7 +5,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use klap_domain::{Move, PlanItem, RenamePlan};
+use klap_domain::{Move, PlanItem, PlanStatus, RenamePlan};
 
 use crate::{FileMover, JournalEvent, PortError, RenameJournal, history};
 
@@ -268,6 +268,47 @@ impl UndoRename {
                 .collect();
             self.journal
                 .append(&JournalEvent::Undone { batch: batch.id })?;
+        }
+        Ok(Some(report))
+    }
+}
+
+/// Refait un lot annulé, dans un nouveau lot lui-même annulable.
+#[derive(Clone)]
+pub struct RedoRename {
+    mover: Arc<dyn FileMover>,
+    journal: Arc<dyn RenameJournal>,
+}
+
+impl RedoRename {
+    pub fn new(mover: Arc<dyn FileMover>, journal: Arc<dyn RenameJournal>) -> Self {
+        Self { mover, journal }
+    }
+
+    /// Retourne `None` si ce lot ne peut pas être refait.
+    pub fn run(&self, batch: u64) -> Result<Option<ApplyReport>, PortError> {
+        let batches = history(self.journal.read()?);
+        let wanted = |b: &crate::Batch| b.id == batch && b.can_redo();
+        let Some(undone) = batches.into_iter().find(wanted) else {
+            return Ok(None);
+        };
+        // Un premier essai a pu en refaire une partie.
+        let mut moves = undone.moves();
+        moves.retain(|m| self.mover.exists(&m.from) || !self.mover.exists(&m.to));
+
+        let plan = RenamePlan::from_moves(&moves, |to, from| self.mover.is_occupied(to, from));
+        let mut report = ApplyReport::default();
+        if plan.ready().next().is_some() {
+            let apply = ApplyRenamePlan::new(self.mover.clone(), self.journal.clone());
+            report = apply.run(&plan)?;
+        }
+        for item in plan.items {
+            if let PlanStatus::Blocked(blocker) = item.status {
+                report.failures.push((item.source, PortError::new(blocker)));
+            }
+        }
+        if report.failures.is_empty() {
+            self.journal.append(&JournalEvent::Redone { batch })?;
         }
         Ok(Some(report))
     }

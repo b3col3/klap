@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use klap_application::{
-    AppMenu, BuildRenamePlan, IdentifyMedia, ImageFetcher, ProcessVideos, RenameJournal,
-    ScanLibrary, SecretStore, SettingsStore, TrackReader, UndoRename,
+    AppMenu, BuildRenamePlan, IdentifyMedia, ImageFetcher, ProcessVideos, RedoRename,
+    RenameJournal, ScanLibrary, SecretStore, SettingsStore, TrackReader, UndoRename,
 };
 use tokio::runtime::Handle;
 
@@ -17,6 +17,7 @@ pub struct Services {
     pub tracks: Arc<dyn TrackReader>,
     pub process: ProcessVideos,
     pub undo: UndoRename,
+    pub redo: RedoRename,
     pub journal: Arc<dyn RenameJournal>,
     pub settings: Arc<dyn SettingsStore>,
     pub secrets: Arc<dyn SecretStore>,

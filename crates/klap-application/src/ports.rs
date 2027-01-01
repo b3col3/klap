@@ -2,7 +2,8 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use klap_domain::{
-    Episode, MediaFile, MediaKind, MediaMatch, ParsedName, ProviderId, Track, TrackEdit,
+    Episode, Links, MediaFile, MediaKind, MediaMatch, ParsedName, ProviderId, Track, TrackEdit,
+    VideoTags,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -67,6 +68,51 @@ pub trait MetadataProvider: Send + Sync {
         media: &MediaMatch,
         language: TitleLanguage,
     ) -> Result<Vec<Episode>, ProviderError>;
+
+    /// Titre d'un épisode dans la langue voulue. À redéfinir si la liste des
+    /// épisodes ne contient pas les traductions.
+    async fn episode_title(
+        &self,
+        episode: &Episode,
+        _language: TitleLanguage,
+    ) -> Result<Option<String>, ProviderError> {
+        Ok(episode.title.clone())
+    }
+
+    /// Identifiants de l'œuvre chez les autres sources.
+    async fn links(&self, media: &MediaMatch) -> Result<Links, ProviderError> {
+        Ok(media.known_links())
+    }
+
+    /// La même œuvre chez cette source, d'après ses identifiants et jamais
+    /// d'après son seul titre.
+    async fn equivalent(
+        &self,
+        _media: &MediaMatch,
+        _language: TitleLanguage,
+    ) -> Result<Option<MediaMatch>, ProviderError> {
+        Ok(None)
+    }
+
+    /// Identifiant TVDB d'un épisode de cette source. TVDB sert de repère
+    /// commun : c'est le seul que les deux sources connaissent.
+    async fn episode_tvdb_id(
+        &self,
+        _media: &MediaMatch,
+        episode: &Episode,
+    ) -> Result<Option<String>, ProviderError> {
+        Ok(episode.id.clone())
+    }
+
+    /// Saison et numéro, chez cette source, d'un épisode désigné par son
+    /// identifiant TVDB.
+    async fn find_episode(
+        &self,
+        _media: &MediaMatch,
+        _tvdb_id: &str,
+    ) -> Result<Option<(u32, u32)>, ProviderError> {
+        Ok(None)
+    }
 }
 
 /// Un cache défaillant ne doit jamais bloquer : les erreurs restent internes.
@@ -87,13 +133,22 @@ pub trait FileMover: Send + Sync {
     fn remove_dir_if_empty(&self, path: &Path);
 }
 
+/// Ce que contient une vidéo.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VideoContent {
+    /// Pistes audio et sous-titres.
+    pub tracks: Vec<Track>,
+    pub tags: VideoTags,
+}
+
 pub trait TrackReader: Send + Sync {
-    /// Pistes audio et sous-titres. `None` : format non pris en charge.
-    fn read(&self, video: &Path) -> Result<Option<Vec<Track>>, PortError>;
+    /// `None` : format non pris en charge.
+    fn read(&self, video: &Path) -> Result<Option<VideoContent>, PortError>;
 }
 
 pub trait TrackWriter: Send + Sync {
     /// Écrit dans `output` une copie contrôlée de `source`, sans réencodage.
+    /// Sans `tags`, les métadonnées sont recopiées.
     /// En cas d'échec, `output` n'existe plus et `source` n'a pas changé.
     ///
     /// `progress` reçoit une part de 0 à 1 et retourne faux pour arrêter.
@@ -102,6 +157,7 @@ pub trait TrackWriter: Send + Sync {
         source: &Path,
         output: &Path,
         edit: &TrackEdit,
+        tags: Option<&VideoTags>,
         progress: &dyn Fn(f32) -> bool,
     ) -> Result<(), PortError>;
     /// Supprime une copie produite par [`Self::write`].
@@ -131,6 +187,8 @@ pub trait AppMenu: Send + Sync {
 pub trait Trash: Send + Sync {
     /// Met un fichier à la corbeille du système, d'où il peut être repris.
     fn send(&self, path: &Path) -> Result<(), PortError>;
+    /// Supprime un fichier, sans retour possible.
+    fn delete(&self, path: &Path) -> Result<(), PortError>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +220,10 @@ pub enum JournalEvent {
     Undone {
         batch: u64,
     },
+    /// Un lot annulé a été refait, dans un nouveau lot.
+    Redone {
+        batch: u64,
+    },
 }
 
 pub trait RenameJournal: Send + Sync {
@@ -177,8 +239,6 @@ pub trait SettingsStore: Send + Sync {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SecretKey {
     Tmdb,
-    Tvdb,
-    TvdbPin,
 }
 
 pub trait SecretStore: Send + Sync {

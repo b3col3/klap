@@ -43,8 +43,8 @@ identifier = "app.klap.Klap"
 description = "Renomme et range films, séries et animes"
 category = "Video"
 authors = ["b3col3"]
-beforePackagingCommand = "cargo build --release -p klap-app"
-binaries = [{ path = "klap", main = true }]
+beforePackagingCommand = "cargo build --release -p klap-app -p klap-cli"
+binaries = [{ path = "klap", main = true }, { path = "klap-cli", main = false }]
 icons = [
   "../../packaging/icon-32.png",
   "../../packaging/icon-128.png",
@@ -75,6 +75,7 @@ name = "klap"
 summary = "Renomme et range films, séries et animes"
 assets = [
   { source = "target/release/klap", dest = "/usr/bin/klap", mode = "755" },
+  { source = "target/release/klap-cli", dest = "/usr/bin/klap-cli", mode = "755" },
   { source = "../../packaging/klap.desktop", dest = "/usr/share/applications/klap.desktop", mode = "644" },
   { source = "../../packaging/icon-32.png", dest = "/usr/share/icons/hicolor/32x32/apps/klap.png", mode = "644" },
   { source = "../../packaging/icon-128.png", dest = "/usr/share/icons/hicolor/128x128/apps/klap.png", mode = "644" },

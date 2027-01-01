@@ -349,6 +349,7 @@ mod tests {
                 year: Some(1999),
                 overview: None,
                 poster_url: None,
+                links: crate::Links::default(),
             },
             kind,
             episodes,
@@ -361,6 +362,8 @@ mod tests {
             number,
             absolute: Some(number),
             title: title.map(Into::into),
+            id: None,
+            aired: None,
         }
     }
 

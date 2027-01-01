@@ -1,18 +1,18 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, hash_map::DefaultHasher},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::DefaultHasher},
     fs::{self, File, FileTimes},
     hash::Hasher as _,
     io::{BufWriter, Seek as _, SeekFrom, Write as _},
     path::Path,
 };
 
-use klap_domain::TrackEdit;
+use klap_domain::{TrackEdit, VideoTags};
 
 use super::{
     Problem,
     ebml::{Element, block_track, children, long_size, put, put_id, put_uint},
     id,
-    read::{Segment, parse_tracks},
+    read::{Segment, parse_tags, parse_title, parse_tracks, simple_tag, tag_level},
 };
 
 /// Longueur d'une entrée du sommaire écrite par [`seek_head`].
@@ -41,6 +41,7 @@ pub fn copy(
     source: &Path,
     output: &Path,
     edit: &TrackEdit,
+    tags: Option<&VideoTags>,
     progress: &dyn Fn(f32) -> bool,
 ) -> Result<(), Problem> {
     if fs::symlink_metadata(source)?.is_symlink() {
@@ -62,7 +63,12 @@ pub fn copy(
     };
     let expected = {
         let mut file = BufWriter::with_capacity(1 << 20, File::create(output)?);
-        let expected = write_segment(&mut input, &parts, edit, &removed, &mut file, &|done| {
+        let change = Change {
+            edit,
+            tags,
+            removed: &removed,
+        };
+        let expected = write_segment(&mut input, &parts, &change, &mut file, &|done| {
             step(done, 0.0)
         })?;
         let file = file.into_inner().map_err(|e| Problem::Io(e.into_error()))?;
@@ -75,7 +81,7 @@ pub fn copy(
     // Des droits non transférables (FAT, partage réseau) ne bloquent pas.
     let _ = fs::set_permissions(output, before.permissions());
 
-    verify(output, &expected, edit, &|done| step(done, 0.5))?;
+    verify(output, &expected, edit, tags, &|done| step(done, 0.5))?;
 
     let after = fs::metadata(source)?;
     if after.len() != before.len() || after.modified().ok() != before.modified().ok() {
@@ -153,14 +159,21 @@ fn check_tracks(input: &mut Segment, parts: &[Part], edit: &TrackEdit) -> Result
     Ok(Removed { uids })
 }
 
+/// Ce qui distingue la copie de l'original.
+struct Change<'a> {
+    edit: &'a TrackEdit,
+    tags: Option<&'a VideoTags>,
+    removed: &'a Removed,
+}
+
 fn write_segment(
     input: &mut Segment,
     parts: &[Part],
-    edit: &TrackEdit,
-    removed: &Removed,
+    change: &Change<'_>,
     file: &mut BufWriter<File>,
     progress: &dyn Fn(u64) -> Result<(), Problem>,
 ) -> Result<Prints, Problem> {
+    let edit = change.edit;
     let mut prints = Prints::new();
     file.write_all(&input.prologue)?;
     let mut head = Vec::new();
@@ -179,10 +192,25 @@ fn write_segment(
         )
     };
     let has_cues = parts.iter().any(|p| p.id == id::CUES);
-    let entries = parts.iter().filter(|p| listed(p.id)).count() + usize::from(has_cues);
+    let new_tags = change
+        .tags
+        .filter(|_| !parts.iter().any(|p| p.id == id::TAGS));
+    let entries = parts.iter().filter(|p| listed(p.id)).count()
+        + usize::from(has_cues)
+        + usize::from(new_tags.is_some());
     let mut index: Vec<(u32, u64)> = Vec::new();
     let mut written = seek_head(&[], entries).len() as u64;
     file.write_all(&vec![0; seek_head(&[], entries).len()])?;
+
+    // Déjà dans le fichier : elles disent ce qu'il faut garder.
+    let mut current = VideoTags::default();
+    if change.tags.is_some() {
+        for part in parts.iter().filter(|p| p.id == id::TAGS) {
+            parse_tags(&input.data_at(part.data, part.size)?, &mut current)?;
+        }
+    }
+    let replaced = change.tags.map(|tags| (tags, tags.contradicts(&current)));
+    let mut missing = change.tags;
 
     let mut clusters: HashMap<u64, Moved> = HashMap::new();
     for part in parts {
@@ -211,7 +239,16 @@ fn write_segment(
             }
             id::TAGS => {
                 let data = input.data_at(part.data, part.size)?;
-                put(&mut out, id::TAGS, &filter_tags(&data, removed)?);
+                let mut content = filter_tags(&data, change.removed, replaced)?;
+                if let Some(tags) = missing.take() {
+                    put_tags(&mut content, tags);
+                }
+                put(&mut out, id::TAGS, &content);
+            }
+            id::INFO if change.tags.is_some() => {
+                let data = input.data_at(part.data, part.size)?;
+                let title = change.tags.and_then(|t| t.title.as_deref());
+                put(&mut out, id::INFO, &replace_title(&data, title)?);
             }
             // Polices, chapitres, informations : recopiés à l'identique.
             _ => out = input.data_at(part.position, part.data - part.position + part.size)?,
@@ -219,6 +256,15 @@ fn write_segment(
         if listed(part.id) {
             index.push((part.id, written));
         }
+        file.write_all(&out)?;
+        written += out.len() as u64;
+    }
+
+    if let Some(tags) = new_tags {
+        let (mut content, mut out) = (Vec::new(), Vec::new());
+        put_tags(&mut content, tags);
+        put(&mut out, id::TAGS, &content);
+        index.push((id::TAGS, written));
         file.write_all(&out)?;
         written += out.len() as u64;
     }
@@ -360,8 +406,75 @@ fn filter_tracks(data: &[u8], edit: &TrackEdit) -> Result<Vec<u8>, Problem> {
     Ok(out)
 }
 
-/// Retire les étiquettes qui ne décrivent que des pistes supprimées.
-fn filter_tags(data: &[u8], removed: &Removed) -> Result<Vec<u8>, Problem> {
+/// Informations générales, avec un nouveau titre s'il y en a un.
+fn replace_title(info: &[u8], title: Option<&str>) -> Result<Vec<u8>, Problem> {
+    let mut out = Vec::new();
+    for element in children(info) {
+        let element = element?;
+        let old = element.id == id::TITLE && title.is_some();
+        if element.id != id::CRC && !old {
+            out.extend_from_slice(element.raw);
+        }
+    }
+    if let Some(title) = title {
+        put(&mut out, id::TITLE, title.as_bytes());
+    }
+    Ok(out)
+}
+
+/// Ajoute une étiquette par niveau : série, saison, épisode.
+fn put_tags(out: &mut Vec<u8>, tags: &VideoTags) {
+    let levels: BTreeSet<u64> = tags.values.keys().map(|(level, _)| *level).collect();
+    for level in levels.into_iter().rev() {
+        let (mut content, mut targets) = (Vec::new(), Vec::new());
+        put_uint(&mut targets, id::TAG_LEVEL, level);
+        put(&mut content, id::TARGETS, &targets);
+        for ((_, name), value) in tags.values.iter().filter(|((l, _), _)| *l == level) {
+            let mut simple = Vec::new();
+            put(&mut simple, id::TAG_NAME, name.as_bytes());
+            put(&mut simple, id::TAG_STRING, value.as_bytes());
+            put(&mut content, id::SIMPLE_TAG, &simple);
+        }
+        put(out, id::TAG, &content);
+    }
+}
+
+/// Étiquette générale sans les valeurs que Klap va écrire. `None` : il n'en
+/// reste rien.
+fn strip_tag(
+    data: &[u8],
+    level: u64,
+    tags: &VideoTags,
+    other_work: bool,
+) -> Result<Option<Vec<u8>>, Problem> {
+    let (mut content, mut useful) = (Vec::new(), false);
+    for element in children(data) {
+        let element = element?;
+        if element.id == id::CRC {
+            continue;
+        }
+        if element.id == id::SIMPLE_TAG {
+            let (name, _) = simple_tag(element.data)?;
+            let stale =
+                tags.is_outdated(level, &name) || other_work && VideoTags::is_managed(&name);
+            if stale || tags.values.contains_key(&(level, name)) {
+                continue;
+            }
+            useful = true;
+        }
+        content.extend_from_slice(element.raw);
+    }
+    Ok(useful.then_some(content))
+}
+
+/// Retire les étiquettes qui ne décrivent que des pistes supprimées, et celles
+/// que `replaced` remplace. Son booléen est vrai si elles parlaient d'une autre
+/// œuvre.
+fn filter_tags(
+    data: &[u8],
+    removed: &Removed,
+    replaced: Option<(&VideoTags, bool)>,
+) -> Result<Vec<u8>, Problem> {
     let mut out = Vec::new();
     for tag in children(data) {
         let tag = tag?;
@@ -370,6 +483,14 @@ fn filter_tags(data: &[u8], removed: &Removed) -> Result<Vec<u8>, Problem> {
         }
         if tag.id != id::TAG {
             out.extend_from_slice(tag.raw);
+            continue;
+        }
+        if let Some((tags, other_work)) = replaced
+            && let Some(level) = tag_level(tag.data)?
+        {
+            if let Some(content) = strip_tag(tag.data, level, tags, other_work)? {
+                put(&mut out, id::TAG, &content);
+            }
             continue;
         }
         let (mut content, mut lost, mut left) = (Vec::new(), false, false);
@@ -489,6 +610,7 @@ fn verify(
     output: &Path,
     expected: &Prints,
     edit: &TrackEdit,
+    tags: Option<&VideoTags>,
     progress: &dyn Fn(u64) -> Result<(), Problem>,
 ) -> Result<(), Problem> {
     let length = fs::metadata(output)?.len();
@@ -499,8 +621,11 @@ fn verify(
         .map(|p| (p.position - copy.start, p.id))
         .collect();
     let mut found = Prints::new();
+    let mut written = VideoTags::default();
     for part in &parts {
         match part.id {
+            id::INFO => written.title = parse_title(&copy.data_at(part.data, part.size)?)?,
+            id::TAGS => parse_tags(&copy.data_at(part.data, part.size)?, &mut written)?,
             id::CLUSTER => {
                 let data = copy.data_at(part.data, part.size)?;
                 let mut time = 0;
@@ -531,6 +656,13 @@ fn verify(
             }
             _ => {}
         }
+    }
+    let described = tags.is_none_or(|tags| {
+        let mut values = tags.values.iter();
+        tags.title == written.title && values.all(|(k, v)| written.values.get(k) == Some(v))
+    });
+    if !described {
+        return Err(Problem::Mismatch);
     }
     let same = found.len() == expected.len()
         && found

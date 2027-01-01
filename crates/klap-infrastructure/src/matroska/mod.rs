@@ -9,8 +9,8 @@ mod write;
 
 use std::{fs, io, path::Path};
 
-use klap_application::{PortError, TrackReader, TrackWriter};
-use klap_domain::{Track, TrackEdit};
+use klap_application::{PortError, TrackReader, TrackWriter, VideoContent};
+use klap_domain::{TrackEdit, VideoTags};
 use thiserror::Error;
 
 mod id {
@@ -67,7 +67,15 @@ mod id {
     pub const TAGS: u32 = 0x1254_C367;
     pub const TAG: u32 = 0x7373;
     pub const TARGETS: u32 = 0x63C0;
+    pub const TAG_LEVEL: u32 = 0x68CA;
     pub const TAG_TRACK_UID: u32 = 0x63C5;
+    pub const TAG_EDITION_UID: u32 = 0x63C9;
+    pub const TAG_CHAPTER_UID: u32 = 0x63C4;
+    pub const TAG_ATTACHMENT_UID: u32 = 0x63C6;
+    pub const SIMPLE_TAG: u32 = 0x67C8;
+    pub const TAG_NAME: u32 = 0x45A3;
+    pub const TAG_STRING: u32 = 0x4487;
+    pub const TITLE: u32 = 0x7BA9;
 }
 
 /// Un en-tête plus gros est anormal ; on évite de saturer la mémoire.
@@ -95,8 +103,8 @@ pub enum Problem {
 pub struct Matroska;
 
 impl TrackReader for Matroska {
-    fn read(&self, video: &Path) -> Result<Option<Vec<Track>>, PortError> {
-        read::tracks(video).map_err(PortError::new)
+    fn read(&self, video: &Path) -> Result<Option<VideoContent>, PortError> {
+        read::content(video).map_err(PortError::new)
     }
 }
 
@@ -106,9 +114,10 @@ impl TrackWriter for Matroska {
         source: &Path,
         output: &Path,
         edit: &TrackEdit,
+        tags: Option<&VideoTags>,
         progress: &dyn Fn(f32) -> bool,
     ) -> Result<(), PortError> {
-        write::copy(source, output, edit, progress).map_err(|problem| {
+        write::copy(source, output, edit, tags, progress).map_err(|problem| {
             let _ = fs::remove_file(output);
             PortError::new(problem)
         })

@@ -9,7 +9,7 @@ use keyring::Entry;
 use klap_application::{PortError, SecretKey, SecretStore};
 
 const SERVICE: &str = "klap";
-const KEYS: [SecretKey; 3] = [SecretKey::Tmdb, SecretKey::Tvdb, SecretKey::TvdbPin];
+const KEYS: [SecretKey; 1] = [SecretKey::Tmdb];
 
 /// Clés API gardées dans le trousseau du système, et en mémoire pendant la session.
 ///
@@ -22,8 +22,6 @@ pub struct KeyringSecrets {
 fn account(key: SecretKey) -> (&'static str, &'static str) {
     match key {
         SecretKey::Tmdb => ("tmdb", "KLAP_TMDB_KEY"),
-        SecretKey::Tvdb => ("tvdb", "KLAP_TVDB_KEY"),
-        SecretKey::TvdbPin => ("tvdb-pin", "KLAP_TVDB_PIN"),
     }
 }
 

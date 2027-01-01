@@ -10,7 +10,8 @@ pub struct HunchParser;
 
 impl NameParser for HunchParser {
     fn parse(&self, path: &Path) -> ParsedName {
-        let result = hunch::hunch(&path.to_string_lossy());
+        let path = without_shelf(path);
+        let result = hunch::hunch(&join_marks(&path.to_string_lossy()));
         let text = |value: Option<&str>| value.map(str::to_owned);
         let number = |n: i32| u32::try_from(n).ok();
 
@@ -35,6 +36,44 @@ impl NameParser for HunchParser {
             },
         }
     }
+}
+
+/// « Films » ou « Séries » range des œuvres : ce n'est jamais un titre.
+fn without_shelf(path: &Path) -> &Path {
+    const SHELVES: [&str; 9] = [
+        "film", "films", "movies", "série", "séries", "series", "tv shows", "anime", "animes",
+    ];
+    let mut parts = path.components();
+    let first = parts.next().map(|c| c.as_os_str().to_string_lossy());
+    let shelf = first.is_some_and(|c| SHELVES.contains(&c.to_lowercase().as_str()));
+    if shelf && parts.clone().next().is_some() {
+        parts.as_path()
+    } else {
+        path
+    }
+}
+
+/// Écrit `S01E01-E02` au lieu de `S01-E01-E02`, dont `hunch` ne lit que le
+/// premier épisode.
+fn join_marks(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut rest = name.chars().peekable();
+    while let Some(c) = rest.next() {
+        let digits = out.trim_end_matches(|c: char| c.is_ascii_digit());
+        let season = digits.len() < out.len()
+            && digits
+                .strip_suffix(['s', 'S'])
+                .is_some_and(|before| !before.ends_with(char::is_alphanumeric));
+        if c == '-' && season && matches!(rest.peek(), Some('e' | 'E')) {
+            let mut next = rest.clone();
+            next.next();
+            if next.next().is_some_and(|c| c.is_ascii_digit()) {
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Première estimation, corrigée ensuite par la source de métadonnées : une
@@ -82,7 +121,7 @@ mod tests {
             Option<u32>,
             &'static [u32],
         );
-        let cases: [Expected; 14] = [
+        let cases: [Expected; 20] = [
             (
                 "The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv",
                 Movie,
@@ -167,6 +206,41 @@ mod tests {
                 None,
                 &[34],
             ),
+            // Noms donnés par Klap lui-même.
+            ("Films/Matrix.mkv", Movie, "Matrix", None, None, &[]),
+            (
+                "Séries/Dark/Saison 01/Dark - S01-E01 - Secrets.mkv",
+                Series,
+                "Dark",
+                None,
+                Some(1),
+                &[1],
+            ),
+            (
+                "Animes/Frieren/Saison 01/Frieren - S01-E12.mkv",
+                Series,
+                "Frieren",
+                None,
+                Some(1),
+                &[12],
+            ),
+            (
+                "Dark - S01-E01-E02 - A & B.mkv",
+                Series,
+                "Dark",
+                None,
+                Some(1),
+                &[1, 2],
+            ),
+            (
+                "Dark - S01-E01-E04.mkv",
+                Series,
+                "Dark",
+                None,
+                Some(1),
+                &[1, 2, 3, 4],
+            ),
+            ("Séries/S01E01.mkv", Series, "", None, Some(1), &[1]),
         ];
         for (name, kind, title, year, season, episodes) in cases {
             let p = HunchParser.parse(Path::new(name));

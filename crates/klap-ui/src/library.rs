@@ -7,13 +7,13 @@ use std::{
 };
 
 use klap_application::{
-    BuildRenamePlan, IdentifyRequest, Outcome, PreviewInput, PreviewIssue, ProviderError,
-    ReviewReason, ScannedFile, Settings, TrackJob,
+    BuildRenamePlan, EpisodeSource, IdentifyRequest, Outcome, PreviewInput, PreviewIssue,
+    ProviderError, ReviewReason, ScannedFile, Settings, TrackJob, VideoContent,
 };
 use klap_domain::{
     Identification, MediaFile, MediaKind, MediaMatch, Move, ParsedName, PlanItem, PlanStatus,
     ReleaseInfo, RenamePlan, Track, TrackChoice, TrackEdit, TrackKey, TrackKind, TrackRules,
-    TrackState, normalize, select_tracks, series_key, split_season_suffix, track_keys,
+    TrackState, VideoTags, normalize, select_tracks, series_key, split_season_suffix, track_keys,
 };
 
 #[derive(Debug, Clone)]
@@ -47,15 +47,20 @@ pub struct Tracks {
     keys: Vec<TrackKey>,
     pub states: Vec<TrackState>,
     pub edit: TrackEdit,
+    /// Métadonnées déjà inscrites dans la vidéo.
+    written: VideoTags,
+    /// Métadonnées à inscrire, s'il en manque.
+    pub tags: Option<VideoTags>,
     /// Pistes audio et sous-titres gardés : l'affichage les relit sans cesse.
     kept: [usize; 2],
 }
 
 impl Tracks {
-    pub fn new(list: Vec<Track>) -> Self {
+    pub fn new(content: VideoContent) -> Self {
         Self {
-            keys: track_keys(&list),
-            list,
+            keys: track_keys(&content.tracks),
+            list: content.tracks,
+            written: content.tags,
             ..Self::default()
         }
     }
@@ -101,7 +106,7 @@ pub enum TrackInfo {
     /// Le format du fichier n'est pas pris en charge.
     Unsupported,
     Unreadable(String),
-    Known(Tracks),
+    Known(Box<Tracks>),
 }
 
 /// Piste affichée dans le détail, pour un fichier ou toute une série.
@@ -125,6 +130,8 @@ pub struct Row {
     pub file: MediaFile,
     pub parsed: ParsedName,
     pub kind_locked: bool,
+    /// Source choisie pour ce fichier ; sinon, celle des réglages.
+    pub source: Option<EpisodeSource>,
     pub state: RowState,
     pub candidates: Vec<MediaMatch>,
     pub checked: bool,
@@ -169,6 +176,7 @@ impl Row {
             file: scanned.file,
             parsed: scanned.parsed,
             kind_locked: false,
+            source: None,
             state: RowState::Waiting,
             candidates: vec![],
             checked: false,
@@ -203,7 +211,7 @@ impl Row {
                 Some(Err(_)) => Status::Incomplete,
                 Some(Ok(item)) => match item.status {
                     PlanStatus::Ready => Status::Ready,
-                    PlanStatus::Unchanged if self.edit().is_some() => Status::Ready,
+                    PlanStatus::Unchanged if self.is_rewritten() => Status::Ready,
                     PlanStatus::Unchanged => Status::Unchanged,
                     PlanStatus::Blocked(_) => Status::Conflict,
                 },
@@ -225,14 +233,29 @@ impl Row {
             .filter(|e| !e.is_empty())
     }
 
-    /// Applique les réglages et les choix aux pistes connues.
-    fn decide(&mut self, rules: &[(MediaKind, TrackRules)]) {
+    /// Métadonnées à inscrire, s'il en manque.
+    pub fn new_tags(&self) -> Option<&VideoTags> {
+        self.known_tracks()?.tags.as_ref()
+    }
+
+    /// Vrai si la vidéo sera recopiée, et pas seulement renommée.
+    fn is_rewritten(&self) -> bool {
+        self.edit().is_some() || self.new_tags().is_some()
+    }
+
+    /// Applique les réglages et les choix au contenu connu de la vidéo.
+    fn decide(&mut self, rules: &[(MediaKind, TrackRules)], write_tags: bool) {
         let kind = self.kind();
+        let identification = match &self.state {
+            RowState::Matched(identification) if write_tags => Some(identification),
+            _ => None,
+        };
         if let TrackInfo::Known(tracks) = &mut self.tracks {
             let rules = rules.iter().find(|(k, _)| *k == kind);
             let rules = rules.map(|(_, r)| r.clone()).unwrap_or_default();
             tracks.states = select_tracks(&tracks.list, &rules, &self.choice);
             tracks.edit = TrackEdit::new(&tracks.list, &tracks.states);
+            tracks.tags = identification.and_then(|i| VideoTags::missing(i, &tracks.written));
             tracks.kept =
                 TrackKind::ALL.map(|kind| tracks.of(kind).filter(|(_, s)| s.keep).count());
         }
@@ -242,6 +265,8 @@ impl Row {
         IdentifyRequest {
             parsed: self.parsed.clone(),
             kind_locked: self.kind_locked,
+            source: self.source,
+            known: self.identification().cloned().map(Box::new),
         }
     }
 }
@@ -290,6 +315,8 @@ pub struct Library {
     query: String,
     sort: Option<(SortKey, bool)>,
     rules: Vec<(MediaKind, TrackRules)>,
+    /// Les métadonnées sont inscrites dans les vidéos.
+    write_tags: bool,
     /// Les sous-dossiers font partie de la liste.
     subfolders: bool,
 }
@@ -368,9 +395,7 @@ impl Library {
             .filter_map(Row::identification)
             .map(|i| &i.media);
         let first = found.next()?;
-        found
-            .all(|m| m.id == first.id && m.provider == first.provider)
-            .then_some(first)
+        found.all(|m| m.is_same(first)).then_some(first)
     }
 
     /// Vrai si les épisodes sont rattachés à des œuvres différentes.
@@ -383,8 +408,7 @@ impl Library {
     pub fn group_candidates(&self, group: usize) -> Vec<MediaMatch> {
         let mut found: Vec<MediaMatch> = Vec::new();
         for candidate in self.members(group).flat_map(|r| &r.candidates) {
-            let known = |m: &MediaMatch| m.id == candidate.id && m.provider == candidate.provider;
-            if !found.iter().any(known) {
+            if !found.iter().any(|m| m.is_same(candidate)) {
                 found.push(candidate.clone());
             }
         }
@@ -412,16 +436,17 @@ impl Library {
         self.subfolders
     }
 
-    /// Prend en compte les réglages de lecture et de pistes.
+    /// Prend en compte les réglages de lecture, de pistes et de métadonnées.
     pub fn set_rules(&mut self, settings: &Settings) {
         self.subfolders = settings.subfolders;
         let rules: Vec<_> = MediaKind::ALL
             .map(|kind| (kind, settings.tracks(kind).clone()))
             .into();
-        if rules != self.rules {
+        if rules != self.rules || self.write_tags != settings.write_tags {
             self.rules = rules;
+            self.write_tags = settings.write_tags;
             for row in &mut self.rows {
-                row.decide(&self.rules);
+                row.decide(&self.rules, self.write_tags);
             }
         }
     }
@@ -437,14 +462,15 @@ impl Library {
             {
                 row.choice = tracks.as_chosen();
             }
-            row.decide(&self.rules);
+            row.decide(&self.rules, self.write_tags);
         }
     }
 
-    /// Vrai si des pistes pourraient être modifiées : il faut alors toutes les
-    /// connaître avant de renommer.
+    /// Vrai si des vidéos pourraient être recopiées : il faut alors connaître le
+    /// contenu de toutes avant de renommer.
     pub fn uses_tracks(&self) -> bool {
-        self.rules.iter().any(|(_, r)| *r != TrackRules::default())
+        self.write_tags
+            || self.rules.iter().any(|(_, r)| *r != TrackRules::default())
             || self.rows.iter().any(|r| !r.choice.is_empty())
     }
 
@@ -456,7 +482,7 @@ impl Library {
             };
             if let TrackInfo::Known(tracks) = &row.tracks {
                 change(&mut row.choice, tracks);
-                row.decide(&self.rules);
+                row.decide(&self.rules, self.write_tags);
             }
         }
     }
@@ -497,6 +523,8 @@ impl Library {
     /// Prépare l'identification d'une ligne et périme les demandes précédentes.
     pub fn begin(&mut self, index: usize) -> Option<(Ticket, IdentifyRequest)> {
         let row = self.rows.get_mut(index)?;
+        // Avant de changer d'état : la demande rappelle ce qui était reconnu.
+        let request = row.request();
         self.last_ticket += 1;
         row.ticket = self.last_ticket;
         row.state = RowState::Searching;
@@ -504,7 +532,7 @@ impl Library {
             index,
             number: row.ticket,
         };
-        Some((ticket, row.request()))
+        Some((ticket, request))
     }
 
     /// Enregistre une réponse, sauf si une demande plus récente l'a remplacée.
@@ -636,11 +664,11 @@ impl Library {
                 let known = row
                     .candidates
                     .iter()
-                    .any(|c| c.id == identification.media.id);
+                    .any(|c| c.is_same(&identification.media));
                 if !known {
                     row.candidates = vec![identification.media.clone()];
                 }
-                RowState::Matched(Box::new(identification))
+                RowState::Matched(identification)
             }
             Outcome::Review { reason, candidates } => {
                 if !candidates.is_empty() {
@@ -650,7 +678,7 @@ impl Library {
             }
             Outcome::Failed(error) => RowState::Failed(error),
         };
-        row.decide(&self.rules);
+        row.decide(&self.rules, self.write_tags);
     }
 
     pub fn toggle(&mut self, index: usize, checked: bool) {
@@ -708,17 +736,16 @@ impl Library {
         }
     }
 
-    /// Vidéos cochées et prêtes dont les pistes changent.
+    /// Vidéos cochées et prêtes dont les pistes ou les métadonnées changent.
     pub fn track_jobs(&self) -> Vec<TrackJob> {
         self.rows
             .iter()
-            .filter(|r| r.checked && r.status() == Status::Ready)
-            .filter_map(|r| {
-                Some(TrackJob {
-                    video: r.file.path.clone(),
-                    size: r.file.size,
-                    edit: r.edit()?.clone(),
-                })
+            .filter(|r| r.checked && r.status() == Status::Ready && r.is_rewritten())
+            .map(|r| TrackJob {
+                video: r.file.path.clone(),
+                size: r.file.size,
+                edit: r.edit().cloned().unwrap_or_default(),
+                tags: r.new_tags().cloned(),
             })
             .collect()
     }
@@ -892,7 +919,7 @@ pub mod tests {
     }
 
     pub fn matched(title: &str, kind: MediaKind, number: u32) -> Outcome {
-        Outcome::Matched(Identification {
+        Outcome::Matched(Box::new(Identification {
             media: MediaMatch {
                 provider: ProviderId::Tmdb,
                 id: title.into(),
@@ -903,6 +930,7 @@ pub mod tests {
                 year: Some(2017),
                 overview: Some("Résumé.".into()),
                 poster_url: None,
+                links: klap_domain::Links::default(),
             },
             kind,
             episodes: vec![Episode {
@@ -910,8 +938,10 @@ pub mod tests {
                 number,
                 absolute: None,
                 title: Some("Secrets".into()),
+                id: None,
+                aired: None,
             }],
-        })
+        }))
     }
 
     fn library() -> Library {
@@ -1014,7 +1044,12 @@ pub mod tests {
             commentary: false,
             channels: None,
         };
-        let known = |tracks: &[Track]| TrackInfo::Known(Tracks::new(tracks.to_vec()));
+        let known = |tracks: &[Track]| {
+            TrackInfo::Known(Box::new(Tracks::new(VideoContent {
+                tracks: tracks.to_vec(),
+                ..VideoContent::default()
+            })))
+        };
         let (audio, text) = (TrackKind::Audio, TrackKind::Subtitle);
         let both = [
             track(2, audio, "ja"),
@@ -1073,6 +1108,36 @@ pub mod tests {
         assert_eq!(library.rows()[0].known_tracks().unwrap().kept(audio), 1);
         library.set_outcome(0, matched("X", MediaKind::Anime, 1));
         assert_eq!(library.rows()[0].known_tracks().unwrap().kept(audio), 2);
+    }
+
+    #[test]
+    fn metadata_is_written_once() {
+        let mut library = library();
+        let path = Path::new("/lib/a.mkv");
+        let known = |tags| {
+            TrackInfo::Known(Box::new(Tracks::new(VideoContent {
+                tags,
+                ..VideoContent::default()
+            })))
+        };
+        library.set_rules(&Settings::default());
+        library.set_tracks(1, path, known(VideoTags::default()));
+        assert!(library.track_jobs().is_empty(), "nothing is known yet");
+        library.set_outcome(1, matched("Dark", MediaKind::Series, 1));
+        preview(&mut library);
+        let job = library.track_jobs().remove(0);
+        assert!(job.edit.is_empty());
+        let tags = job.tags.unwrap();
+        assert_eq!(tags.title.as_deref(), Some("Secrets"));
+
+        library.set_tracks(1, path, known(tags));
+        assert!(library.track_jobs().is_empty());
+        library.set_tracks(1, path, known(VideoTags::default()));
+        library.set_rules(&Settings {
+            write_tags: false,
+            ..Settings::default()
+        });
+        assert!(library.track_jobs().is_empty());
     }
 
     #[test]
@@ -1145,7 +1210,7 @@ pub mod tests {
         assert_eq!(library.count(Filter::Review), 1);
         assert_eq!(
             library.new_name(&library.rows()[1]).unwrap(),
-            "Dark/Saison 01/Dark - S01E01 - Secrets.mkv"
+            "Séries/Dark/Saison 01/Dark - S01-E01 - Secrets.mkv"
         );
 
         library.toggle(0, false);

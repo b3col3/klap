@@ -1,82 +1,68 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
+//! `TheTVDB`, lu sur son site public : aucune clé n'est nécessaire.
+//!
+//! Ces adresses ne sont pas documentées et peuvent changer. Une page dont la
+//! forme n'est pas reconnue est donc signalée, jamais prise pour une page vide.
+
+use std::{collections::HashMap, time::Duration};
 
 use async_trait::async_trait;
-use klap_application::{
-    MetadataProvider, ProviderError, SearchQuery, SecretKey, SecretStore, TitleLanguage,
-};
-use klap_domain::{Episode, MediaKind, MediaMatch, ProviderId};
+use klap_application::{MetadataProvider, ProviderError, SearchQuery, TitleLanguage};
+use klap_domain::{Episode, Links, MediaKind, MediaMatch, ProviderId};
 use reqwest::Client;
+use scraper::{ElementRef, Html, Selector};
 use serde::Deserialize;
-use serde_json::json;
-use tokio::sync::Mutex;
+use serde_json::{Value, json};
 
 use super::{http::Api, is_anime_origin, non_empty, real_title};
 
-const URL: &str = "https://api4.thetvdb.com/v4";
-/// Garde-fou contre une pagination sans fin (500 épisodes par page).
-const MAX_PAGES: u32 = 20;
+const SITE: &str = "https://thetvdb.com";
+/// Adresse utilisée par la page de recherche du site.
+const SEARCH: &str = "https://api4.thetvdb.com/web/search/queries";
+const RESULTS: u32 = 20;
+/// Fiches lues au plus par recherche pour connaître leurs genres.
+const MAX_PAGES: usize = 5;
 
 pub struct Tvdb {
     client: Client,
-    secrets: Arc<dyn SecretStore>,
-    base: String,
+    site: String,
+    search: String,
     api: Api,
-    session: Mutex<Option<Session>>,
-}
-
-struct Session {
-    credentials: (String, Option<String>),
-    token: String,
 }
 
 #[derive(Deserialize)]
-struct Envelope<T> {
-    data: T,
-    links: Option<Links>,
+struct Answer {
+    results: Vec<Page>,
 }
 
 #[derive(Deserialize)]
-struct Links {
-    next: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct Token {
-    token: String,
+struct Page {
+    hits: Vec<Found>,
 }
 
 #[derive(Deserialize)]
 struct Found {
-    tvdb_id: String,
+    /// `series-334824` ou `movie-169`.
+    #[serde(rename = "objectID")]
+    object: String,
     name: Option<String>,
     year: Option<String>,
     country: Option<String>,
     primary_language: Option<String>,
     overview: Option<String>,
     image_url: Option<String>,
-    #[serde(default)]
+    /// Absents des séries : seule leur fiche les donne.
     genres: Option<Vec<String>>,
-    #[serde(default)]
     aliases: Option<Vec<String>>,
-    #[serde(default)]
     translations: Option<HashMap<String, String>>,
-    #[serde(default)]
     overviews: Option<HashMap<String, String>>,
+    remote_ids: Option<Vec<RemoteId>>,
 }
 
 #[derive(Deserialize)]
-struct EpisodePage {
-    #[serde(default)]
-    episodes: Option<Vec<FoundEpisode>>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct FoundEpisode {
-    season_number: Option<u32>,
-    number: Option<u32>,
-    absolute_number: Option<u32>,
-    name: Option<String>,
+struct RemoteId {
+    id: Value,
+    #[serde(rename = "sourceName")]
+    source: Option<String>,
 }
 
 fn code(language: TitleLanguage) -> &'static str {
@@ -90,88 +76,105 @@ fn code(language: TitleLanguage) -> &'static str {
     }
 }
 
-impl Tvdb {
-    pub fn new(client: Client, secrets: Arc<dyn SecretStore>) -> Self {
-        Self::with_url(client, secrets, URL)
-    }
-
-    pub fn with_url(client: Client, secrets: Arc<dyn SecretStore>, base: &str) -> Self {
-        Self {
-            client,
-            secrets,
-            base: base.to_owned(),
-            api: Api::new(ProviderId::Tvdb, Duration::from_millis(100), 10),
-            session: Mutex::new(None),
-        }
-    }
-
-    async fn token(&self) -> Result<String, ProviderError> {
-        let key = self
-            .secrets
-            .get(SecretKey::Tvdb)
-            .ok_or(ProviderError::MissingKey(ProviderId::Tvdb))?;
-        let credentials = (key, self.secrets.get(SecretKey::TvdbPin));
-        let mut session = self.session.lock().await;
-        if let Some(open) = session.as_ref()
-            && open.credentials == credentials
-        {
-            return Ok(open.token.clone());
-        }
-        let mut body = json!({ "apikey": credentials.0 });
-        if let Some(pin) = &credentials.1 {
-            body["pin"] = json!(pin);
-        }
-        let request = self.client.post(format!("{}/login", self.base)).json(&body);
-        let response: Envelope<Token> = self.api.json(request).await?;
-        let token = response.data.token;
-        *session = Some(Session {
-            credentials,
-            token: token.clone(),
-        });
-        Ok(token)
-    }
-
-    async fn get<T: serde::de::DeserializeOwned>(
-        &self,
-        path: &str,
-        query: &[(&str, &str)],
-    ) -> Result<Envelope<T>, ProviderError> {
-        let request = |token: String| {
-            self.client
-                .get(format!("{}{path}", self.base))
-                .query(query)
-                .bearer_auth(token)
-        };
-        match self.api.json(request(self.token().await?)).await {
-            // Le jeton expire après un mois : on se reconnecte une fois.
-            Err(ProviderError::Unauthorized(_)) => {
-                *self.session.lock().await = None;
-                self.api.json(request(self.token().await?)).await
-            }
-            result => result,
-        }
-    }
-
-    async fn all_episodes(
-        &self,
-        id: &str,
-        language: TitleLanguage,
-    ) -> Result<Vec<FoundEpisode>, ProviderError> {
-        let path = format!("/series/{id}/episodes/default/{}", code(language));
-        let mut all = Vec::new();
-        for page in 0..MAX_PAGES {
-            let page: Envelope<EpisodePage> =
-                self.get(&path, &[("page", &page.to_string())]).await?;
-            all.extend(page.data.episodes.unwrap_or_default());
-            if non_empty(page.links.and_then(|l| l.next)).is_none() {
-                break;
-            }
-        }
-        Ok(all)
+fn section(kind: MediaKind) -> &'static str {
+    if kind.is_episodic() {
+        "series"
+    } else {
+        "movie"
     }
 }
 
+fn invalid(detail: &str) -> ProviderError {
+    ProviderError::Invalid(ProviderId::Tvdb, detail.into())
+}
+
+impl Tvdb {
+    pub fn new(client: Client) -> Self {
+        Self::with_url(client, SITE, SEARCH)
+    }
+
+    pub fn with_url(client: Client, site: &str, search: &str) -> Self {
+        Self {
+            client,
+            site: site.to_owned(),
+            search: search.to_owned(),
+            // Un site, pas une API : on reste discret.
+            api: Api::new(ProviderId::Tvdb, Duration::from_secs(1), 5),
+        }
+    }
+
+    async fn find(&self, query: &str, filters: &str) -> Result<Vec<Found>, ProviderError> {
+        let body = json!({ "requests": [{
+            "indexName": "TVDB",
+            "params": { "query": query, "filters": filters, "hitsPerPage": RESULTS, "page": 0 }
+        }] });
+        let answer: Answer = self
+            .api
+            .json(self.client.post(&self.search).json(&body))
+            .await?;
+        let page = answer.results.into_iter().next();
+        Ok(page.ok_or_else(|| invalid("no result list"))?.hits)
+    }
+
+    async fn page(&self, path: &str) -> Result<(String, String), ProviderError> {
+        let request = self.client.get(format!("{}{path}", self.site));
+        let (url, page) = self.api.page(request).await?;
+        Ok((url.path().to_owned(), page))
+    }
+
+    /// Transforme les réponses, et lit les fiches qui disent seules si une
+    /// série asiatique est un anime.
+    async fn matches(
+        &self,
+        found: Vec<Found>,
+        kind: MediaKind,
+        language: TitleLanguage,
+    ) -> Result<Vec<MediaMatch>, ProviderError> {
+        let mut pages = 0;
+        let mut matches = Vec::new();
+        for mut found in found {
+            if kind.is_episodic() && found.genres.is_none() && is_asian(&found) && pages < MAX_PAGES
+            {
+                pages += 1;
+                let path = format!("/dereferrer/series/{}", found.id());
+                found.genres = Some(read_genres(&self.page(&path).await?.1)?);
+            }
+            matches.extend(to_match(found, kind, language));
+        }
+        Ok(matches)
+    }
+}
+
+impl Found {
+    fn id(&self) -> &str {
+        self.object.rsplit('-').next().unwrap_or_default()
+    }
+
+    fn links(&self) -> Links {
+        let find = |name: &str| {
+            let ids = self.remote_ids.iter().flatten();
+            let mut ids = ids.filter(|r| r.source.as_deref() == Some(name));
+            ids.next().and_then(|r| match &r.id {
+                Value::String(id) => non_empty(Some(id.clone())),
+                Value::Number(id) => Some(id.to_string()),
+                _ => None,
+            })
+        };
+        Links {
+            tmdb: find("TheMovieDB.com"),
+            tvdb: Some(self.id().to_owned()),
+            imdb: find("IMDB"),
+        }
+    }
+}
+
+fn is_asian(found: &Found) -> bool {
+    let origin = [&found.country, &found.primary_language];
+    is_anime_origin(origin.into_iter().filter_map(|code| code.as_deref()))
+}
+
 fn to_match(found: Found, wanted: MediaKind, language: TitleLanguage) -> Option<MediaMatch> {
+    let (id, links, asian) = (found.id().to_owned(), found.links(), is_asian(&found));
     let translations = found.translations.unwrap_or_default();
     let mut overviews = found.overviews.unwrap_or_default();
     let name = non_empty(found.name);
@@ -180,13 +183,8 @@ fn to_match(found: Found, wanted: MediaKind, language: TitleLanguage) -> Option<
         .or_else(|| translations.get("eng"))
         .cloned()
         .or_else(|| name.clone())?;
-    let origin = [&found.country, &found.primary_language];
-    let asian = is_anime_origin(origin.into_iter().filter_map(|code| code.as_deref()));
-    let animated = found
-        .genres
-        .unwrap_or_default()
-        .iter()
-        .any(|g| g == "Anime" || g == "Animation");
+    let genres = found.genres.unwrap_or_default();
+    let animated = genres.iter().any(|g| g == "Anime" || g == "Animation");
     let kind = match wanted {
         MediaKind::Movie => MediaKind::Movie,
         _ if asian && animated => MediaKind::Anime,
@@ -204,7 +202,7 @@ fn to_match(found: Found, wanted: MediaKind, language: TitleLanguage) -> Option<
         .collect();
     Some(MediaMatch {
         provider: ProviderId::Tvdb,
-        id: found.tvdb_id,
+        id,
         kind,
         title,
         original_title,
@@ -214,7 +212,121 @@ fn to_match(found: Found, wanted: MediaKind, language: TitleLanguage) -> Option<
             .remove(code(language))
             .or_else(|| non_empty(found.overview)),
         poster_url: non_empty(found.image_url),
+        links,
     })
+}
+
+/// Les sélecteurs sont constants : un échec serait une faute de frappe.
+fn selector(css: &str) -> Selector {
+    Selector::parse(css).expect("valid selector")
+}
+
+fn text(element: ElementRef<'_>) -> String {
+    let text: String = element.text().collect();
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn read_genres(page: &str) -> Result<Vec<String>, ProviderError> {
+    let page = Html::parse_document(page);
+    let (label, link) = (selector("strong"), selector("span a"));
+    let block = selector("#series_basic_info li.list-group-item");
+    let mut blocks = page.select(&block).peekable();
+    if blocks.peek().is_none() {
+        return Err(invalid("unknown series page"));
+    }
+    let genres = blocks.find(|b| b.select(&label).next().is_some_and(|l| text(l) == "Genres"));
+    Ok(genres
+        .map(|block| block.select(&link).map(text).collect())
+        .unwrap_or_default())
+}
+
+/// Épisodes d'une page « All Seasons », avec leur titre d'origine.
+fn read_episodes(page: &str) -> Result<Vec<Episode>, ProviderError> {
+    let page = Html::parse_document(page);
+    let (label, link) = (
+        selector(".episode-label"),
+        selector("a[href*='/episodes/']"),
+    );
+    let mut episodes = Vec::new();
+    for heading in page.select(&selector(".list-group-item-heading")) {
+        let Some(label) = heading.select(&label).next().map(text) else {
+            continue;
+        };
+        let link = heading.select(&link).next();
+        let id = link
+            .and_then(|a| a.value().attr("href")?.rsplit('/').next())
+            .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()));
+        let (Some((season, number)), Some(link), Some(id)) = (numbers(&label), link, id) else {
+            return Err(invalid(&format!("unknown episode {label}")));
+        };
+        episodes.push(Episode {
+            season,
+            number,
+            absolute: None,
+            title: real_title(Some(text(link))),
+            id: Some(id.to_owned()),
+            aired: aired(heading),
+        });
+    }
+    if episodes.is_empty() {
+        return Err(invalid("no episode list"));
+    }
+    Ok(episodes)
+}
+
+/// Date sous le titre d'un épisode, si elle est connue.
+fn aired(heading: ElementRef<'_>) -> Option<String> {
+    let block = heading.parent().and_then(ElementRef::wrap)?;
+    let lines = selector(".list-inline li");
+    block.select(&lines).find_map(|line| date(&text(line)))
+}
+
+/// `December 1, 2017` devient `2017-12-01`.
+fn date(text: &str) -> Option<String> {
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let (day, year) = text.split_once(", ")?;
+    let (month, day) = day.split_once(' ')?;
+    let month = MONTHS.iter().position(|m| *m == month)? + 1;
+    let (day, year): (u32, u32) = (day.parse().ok()?, year.parse().ok()?);
+    Some(format!("{year:04}-{month:02}-{day:02}"))
+}
+
+/// `S01E02`, ou `SPECIAL 0x2` pour un épisode hors saison.
+fn numbers(label: &str) -> Option<(u32, u32)> {
+    let (season, number) = match label.strip_prefix("SPECIAL ") {
+        Some(special) => special.split_once('x')?,
+        None => label.strip_prefix('S')?.split_once('E')?,
+    };
+    Some((season.parse().ok()?, number.parse().ok()?))
+}
+
+fn read_translation(page: &str, language: TitleLanguage) -> Option<String> {
+    let page = Html::parse_document(page);
+    let titles: HashMap<&str, &str> = page
+        .select(&selector(".change_translation_text[data-language]"))
+        .filter_map(|e| {
+            Some((
+                e.value().attr("data-language")?,
+                e.value().attr("data-title")?,
+            ))
+        })
+        .collect();
+    [code(language), "eng"]
+        .into_iter()
+        .find_map(|code| real_title(titles.get(code).map(|t| (*t).to_owned())))
 }
 
 #[async_trait]
@@ -224,60 +336,90 @@ impl MetadataProvider for Tvdb {
     }
 
     async fn search(&self, query: &SearchQuery) -> Result<Vec<MediaMatch>, ProviderError> {
-        let kind = if query.kind.is_episodic() {
-            "series"
-        } else {
-            "movie"
-        };
-        let found: Envelope<Option<Vec<Found>>> = self
-            .get(
-                "/search",
-                &[("query", &query.title), ("type", kind), ("limit", "20")],
-            )
-            .await?;
-        Ok(found
-            .data
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|f| to_match(f, query.kind, query.language))
-            .filter(|m| !query.anime_only || m.kind == MediaKind::Anime)
-            .collect())
+        let filters = format!("type:{}", section(query.kind));
+        let found = self.find(&query.title, &filters).await?;
+        let mut matches = self.matches(found, query.kind, query.language).await?;
+        matches.retain(|m| !query.anime_only || m.kind == MediaKind::Anime);
+        Ok(matches)
     }
 
     async fn episodes(
         &self,
         media: &MediaMatch,
-        language: TitleLanguage,
+        _: TitleLanguage,
     ) -> Result<Vec<Episode>, ProviderError> {
-        let mut episodes: Vec<Episode> = self
-            .all_episodes(&media.id, language)
-            .await?
-            .into_iter()
-            .filter_map(|e| {
-                Some(Episode {
-                    season: e.season_number?,
-                    number: e.number?,
-                    // TVDB écrit 0 quand le numéro absolu est inconnu.
-                    absolute: e.absolute_number.filter(|n| *n > 0),
-                    title: real_title(e.name),
-                })
-            })
-            .collect();
-        if language != TitleLanguage::English
-            && (episodes.is_empty() || episodes.iter().any(|e| e.title.is_none()))
-        {
-            let english = Box::pin(self.episodes(media, TitleLanguage::English)).await?;
-            if episodes.is_empty() {
-                return Ok(english);
-            }
-            let mut titles: HashMap<_, _> = english
-                .into_iter()
-                .map(|e| ((e.season, e.number), e.title))
-                .collect();
-            for episode in episodes.iter_mut().filter(|e| e.title.is_none()) {
-                episode.title = titles.remove(&(episode.season, episode.number)).flatten();
+        // L'identifiant renvoie à la fiche, dont l'adresse contient le titre.
+        let (series, _) = self
+            .page(&format!("/dereferrer/series/{}", media.id))
+            .await?;
+        if !series.starts_with("/series/") {
+            return Err(invalid("unknown series address"));
+        }
+        let (_, page) = self.page(&format!("{series}/allseasons/official")).await?;
+        let mut episodes = read_episodes(&page)?;
+        if media.kind == MediaKind::Anime {
+            let (_, page) = self.page(&format!("{series}/allseasons/absolute")).await?;
+            // Une série sans numérotation absolue n'a pas d'épisodes ici.
+            let absolute: HashMap<_, _> = match read_episodes(&page) {
+                Ok(list) => list
+                    .into_iter()
+                    .filter(|e| e.season == 1)
+                    .map(|e| (e.id, e.number))
+                    .collect(),
+                Err(error) => {
+                    tracing::warn!(%error, %series, "no absolute numbering");
+                    HashMap::new()
+                }
+            };
+            for episode in episodes.iter_mut().filter(|e| e.season > 0) {
+                episode.absolute = absolute.get(&episode.id).copied();
             }
         }
         Ok(episodes)
+    }
+
+    /// La liste n'a que les titres d'origine : les traductions sont sur la page
+    /// de chaque épisode.
+    async fn episode_title(
+        &self,
+        episode: &Episode,
+        language: TitleLanguage,
+    ) -> Result<Option<String>, ProviderError> {
+        let Some(id) = &episode.id else {
+            return Ok(episode.title.clone());
+        };
+        let (_, page) = self.page(&format!("/dereferrer/episode/{id}")).await?;
+        Ok(read_translation(&page, language).or_else(|| episode.title.clone()))
+    }
+
+    async fn equivalent(
+        &self,
+        media: &MediaMatch,
+        language: TitleLanguage,
+    ) -> Result<Option<MediaMatch>, ProviderError> {
+        let section = section(media.kind);
+        let wanted = media.known_links();
+        let mut found = None;
+        if let Some(id) = &wanted.tvdb {
+            let filters = format!("objectID:{section}-{id}");
+            found = self.find("", &filters).await?.into_iter().next();
+        } else {
+            let titles = [Some(&media.title), media.original_title.as_ref()];
+            for title in titles.into_iter().flatten() {
+                let hits = self.find(title, &format!("type:{section}")).await?;
+                found = hits.into_iter().find(|hit| {
+                    let links = hit.links();
+                    let same = |a: &Option<String>, b: &Option<String>| a.is_some() && a == b;
+                    same(&links.tmdb, &wanted.tmdb) || same(&links.imdb, &wanted.imdb)
+                });
+                if found.is_some() {
+                    break;
+                }
+            }
+        }
+        let matches = self
+            .matches(found.into_iter().collect(), media.kind, language)
+            .await?;
+        Ok(matches.into_iter().next())
     }
 }

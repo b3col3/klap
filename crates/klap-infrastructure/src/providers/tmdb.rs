@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use klap_application::{
     MetadataProvider, ProviderError, SearchQuery, SecretKey, SecretStore, TitleLanguage,
 };
-use klap_domain::{Episode, MediaKind, MediaMatch, ProviderId};
+use klap_domain::{Episode, Links, MediaKind, MediaMatch, ProviderId};
 use reqwest::{Client, RequestBuilder};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -45,9 +45,41 @@ struct Found {
     poster_path: Option<String>,
     #[serde(default)]
     genre_ids: Vec<u32>,
+    /// La fiche d'une œuvre détaille ses genres ; une recherche les numérote.
+    #[serde(default)]
+    genres: Vec<Genre>,
     #[serde(default)]
     origin_country: Vec<String>,
     original_language: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Genre {
+    id: u32,
+}
+
+#[derive(Deserialize)]
+struct ExternalIds {
+    imdb_id: Option<String>,
+    tvdb_id: Option<u64>,
+}
+
+/// Œuvres désignées par l'identifiant d'un autre site.
+#[derive(Deserialize)]
+struct Linked {
+    #[serde(default)]
+    movie_results: Vec<Found>,
+    #[serde(default)]
+    tv_results: Vec<Found>,
+    #[serde(default)]
+    tv_episode_results: Vec<LinkedEpisode>,
+}
+
+#[derive(Deserialize)]
+struct LinkedEpisode {
+    show_id: u64,
+    season_number: u32,
+    episode_number: u32,
 }
 
 #[derive(Deserialize)]
@@ -70,6 +102,7 @@ struct SeasonEpisode {
     episode_number: u32,
     season_number: u32,
     name: Option<String>,
+    air_date: Option<String>,
 }
 
 fn code(language: TitleLanguage) -> &'static str {
@@ -81,6 +114,10 @@ fn code(language: TitleLanguage) -> &'static str {
         TitleLanguage::Italian => "it-IT",
         TitleLanguage::Japanese => "ja-JP",
     }
+}
+
+fn section(kind: MediaKind) -> &'static str {
+    if kind.is_episodic() { "tv" } else { "movie" }
 }
 
 impl Tmdb {
@@ -188,9 +225,13 @@ impl Tmdb {
 fn to_match(found: Found, wanted: MediaKind) -> MediaMatch {
     let countries = found.origin_country.iter().map(String::as_str);
     let asian = is_anime_origin(countries.chain(found.original_language.as_deref()));
+    let genres = found.genres.iter().map(|g| g.id);
+    let animated = genres
+        .chain(found.genre_ids.iter().copied())
+        .any(|g| g == ANIMATION);
     let kind = match wanted {
         MediaKind::Movie => MediaKind::Movie,
-        _ if asian && found.genre_ids.contains(&ANIMATION) => MediaKind::Anime,
+        _ if asian && animated => MediaKind::Anime,
         _ => MediaKind::Series,
     };
     MediaMatch {
@@ -205,6 +246,7 @@ fn to_match(found: Found, wanted: MediaKind) -> MediaMatch {
         poster_url: found
             .poster_path
             .map(|p| format!("https://image.tmdb.org/t/p/w342{p}")),
+        links: Links::default(),
     }
 }
 
@@ -241,6 +283,8 @@ impl MetadataProvider for Tmdb {
                 number: e.episode_number,
                 absolute: None,
                 title: real_title(e.name),
+                id: None,
+                aired: non_empty(e.air_date),
             })
             .collect();
 
@@ -257,5 +301,77 @@ impl MetadataProvider for Tmdb {
             }
         }
         Ok(episodes)
+    }
+
+    async fn links(&self, media: &MediaMatch) -> Result<Links, ProviderError> {
+        let path = format!("/{}/{}/external_ids", section(media.kind), media.id);
+        let ids: ExternalIds = self.api.json(self.get(&path)?).await?;
+        Ok(Links {
+            tmdb: Some(media.id.clone()),
+            tvdb: ids.tvdb_id.map(|id| id.to_string()),
+            imdb: non_empty(ids.imdb_id),
+        })
+    }
+
+    async fn equivalent(
+        &self,
+        media: &MediaMatch,
+        language: TitleLanguage,
+    ) -> Result<Option<MediaMatch>, ProviderError> {
+        let language = [("language", code(language))];
+        let Links { tmdb, tvdb, imdb } = media.known_links();
+        if let Some(id) = tmdb {
+            let path = format!("/{}/{id}", section(media.kind));
+            let found: Found = self.api.json(self.get(&path)?.query(&language)).await?;
+            return Ok(Some(to_match(found, media.kind)));
+        }
+        // TMDB ne relie que les séries à TVDB.
+        let tvdb = tvdb.filter(|_| media.kind.is_episodic());
+        for (id, source) in [(tvdb, "tvdb_id"), (imdb, "imdb_id")] {
+            let Some(id) = id else { continue };
+            let request = self
+                .get(&format!("/find/{id}"))?
+                .query(&language)
+                .query(&[("external_source", source)]);
+            let linked: Linked = self.api.json(request).await?;
+            let found = if media.kind.is_episodic() {
+                linked.tv_results
+            } else {
+                linked.movie_results
+            };
+            if let Some(found) = found.into_iter().next() {
+                return Ok(Some(to_match(found, media.kind)));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn episode_tvdb_id(
+        &self,
+        media: &MediaMatch,
+        episode: &Episode,
+    ) -> Result<Option<String>, ProviderError> {
+        let path = format!(
+            "/tv/{}/season/{}/episode/{}/external_ids",
+            media.id, episode.season, episode.number
+        );
+        let ids: ExternalIds = self.api.json(self.get(&path)?).await?;
+        Ok(ids.tvdb_id.map(|id| id.to_string()))
+    }
+
+    async fn find_episode(
+        &self,
+        media: &MediaMatch,
+        tvdb_id: &str,
+    ) -> Result<Option<(u32, u32)>, ProviderError> {
+        let request = self
+            .get(&format!("/find/{tvdb_id}"))?
+            .query(&[("external_source", "tvdb_id")]);
+        let linked: Linked = self.api.json(request).await?;
+        // Le même numéro peut désigner autre chose qu'un épisode de cette série.
+        let mut found = linked.tv_episode_results.into_iter();
+        Ok(found
+            .find(|e| e.show_id.to_string() == media.id)
+            .map(|e| (e.season_number, e.episode_number)))
     }
 }

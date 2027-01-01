@@ -155,7 +155,7 @@ fn contains(data: &[u8], text: &str) -> bool {
 #[test]
 fn lists_tracks() {
     let w = world(&sample(false));
-    let tracks = Matroska.read(&w.source).unwrap().unwrap();
+    let tracks = Matroska.read(&w.source).unwrap().unwrap().tracks;
     let found: Vec<_> = tracks
         .iter()
         .map(|t| {
@@ -187,7 +187,13 @@ fn removes_a_track_and_keeps_the_others_intact() {
         let original = sample(cues_first);
         let w = world(&original);
         Matroska
-            .write(&w.source, &w.output, &edit(&[3], &[(4, false)]), &|_| true)
+            .write(
+                &w.source,
+                &w.output,
+                &edit(&[3], &[(4, false)]),
+                None,
+                &|_| true,
+            )
             .unwrap();
         assert_eq!(fs::read(&w.source).unwrap(), original);
 
@@ -200,7 +206,7 @@ fn removes_a_track_and_keeps_the_others_intact() {
         for text in ["fre0", "fre2", "seul"] {
             assert!(!contains(&copy, text), "{text}");
         }
-        let tracks = Matroska.read(&w.output).unwrap().unwrap();
+        let tracks = Matroska.read(&w.output).unwrap().unwrap().tracks;
         let left: Vec<_> = tracks.iter().map(|t| (t.number, t.default)).collect();
         assert_eq!(left, [(2, true), (4, false)]);
 
@@ -236,18 +242,18 @@ fn refuses_unusual_files() {
     let cut = good[..good.len() - 40].to_vec();
     for (name, content) in [("cut", cut), ("garbage", garbage)] {
         let w = world(&content);
-        let result = Matroska.write(&w.source, &w.output, &edit(&[3], &[]), &|_| true);
+        let result = Matroska.write(&w.source, &w.output, &edit(&[3], &[]), None, &|_| true);
         assert!(result.is_err(), "{name}");
         assert!(!w.output.exists(), "{name}");
         assert_eq!(fs::read(&w.source).unwrap(), content);
     }
     // Taille totale inconnue, mais contenu régulier : lisible sans risque.
     let w = world(&live);
-    let result = Matroska.write(&w.source, &w.output, &edit(&[3], &[]), &|_| true);
+    let result = Matroska.write(&w.source, &w.output, &edit(&[3], &[]), None, &|_| true);
     assert_eq!(result, Ok(()));
     // La piste demandée n'existe plus dans le fichier.
     let w = world(&good);
-    let result = Matroska.write(&w.source, &w.output, &edit(&[8], &[]), &|_| true);
+    let result = Matroska.write(&w.source, &w.output, &edit(&[8], &[]), None, &|_| true);
     assert!(result.is_err() && !w.output.exists());
 }
 
@@ -256,7 +262,7 @@ fn stops_at_any_time_without_leftovers() {
     let w = world(&sample(false));
     for limit in 0..5 {
         let calls = Cell::new(0);
-        let result = Matroska.write(&w.source, &w.output, &edit(&[3], &[]), &|part| {
+        let result = Matroska.write(&w.source, &w.output, &edit(&[3], &[]), None, &|part| {
             assert!((0.0..=1.0).contains(&part));
             calls.set(calls.get() + 1);
             calls.get() <= limit
@@ -264,4 +270,108 @@ fn stops_at_any_time_without_leftovers() {
         assert!(result.is_err(), "{limit}");
         assert!(!w.output.exists());
     }
+}
+
+fn wanted(tmdb: &str) -> VideoTags {
+    let value = |level, name: &str, value: &str| ((level, name.to_owned()), value.to_owned());
+    VideoTags {
+        title: Some("Secrets – é".into()),
+        values: [
+            value(70, "TITLE", "Dark"),
+            value(70, "TMDB", tmdb),
+            value(50, "TITLE", "Secrets – é"),
+        ]
+        .into(),
+    }
+}
+
+/// Copie une vidéo avec ses nouvelles métadonnées, et les relit.
+fn tagged(content: &[u8], tags: &VideoTags) -> Vec<u8> {
+    let copy = tagged_as(content, tags);
+    let read = Matroska.read(&world(&copy).source).unwrap().unwrap();
+    assert!(tags.is_written_in(&read.tags), "{:?}", read.tags);
+    copy
+}
+
+fn tagged_as(content: &[u8], tags: &VideoTags) -> Vec<u8> {
+    let w = world(content);
+    let edit = TrackEdit::default();
+    Matroska
+        .write(&w.source, &w.output, &edit, Some(tags), &|_| true)
+        .unwrap();
+    let read = Matroska.read(&w.output).unwrap().unwrap();
+    assert_eq!(read.tracks.len(), 3, "the tracks do not change");
+    fs::read(&w.output).unwrap()
+}
+
+#[test]
+fn completes_the_metadata_and_keeps_the_rest() {
+    let others = element(id::TAG, |t| {
+        for (name, value) in [
+            ("ENCODER", "x265"),
+            ("TITLE", "ancien"),
+            ("SUMMARY", "gardé"),
+        ] {
+            let simple = element(id::SIMPLE_TAG, |s| {
+                put(s, id::TAG_NAME, name.as_bytes());
+                put(s, id::TAG_STRING, value.as_bytes());
+            });
+            t.extend_from_slice(&simple);
+        }
+    });
+    let mut with_tags = sample(true);
+    let extra = element(id::TAGS, |t| t.extend_from_slice(&others));
+    with_tags.extend_from_slice(&extra);
+    // Taille du segment, après l'en-tête du fichier et son identifiant.
+    let size = (with_tags.len() - 28) as u64;
+    with_tags[20..28].copy_from_slice(&long_size(size));
+
+    let copy = tagged(&with_tags, &wanted("tv/1"));
+    for text in ["ENCODER", "x265", "gardé", "seul", "deux", "image0", "fre2"] {
+        assert!(contains(&copy, text), "{text}");
+    }
+    assert!(!contains(&copy, "ancien"));
+
+    // Même œuvre : rien ne se répète. Autre œuvre : rien ne reste de la première.
+    let again = tagged(&copy, &wanted("tv/1"));
+    assert_eq!(again.len(), copy.len());
+    assert!(contains(&again, "gardé"));
+    // L'année de la série, écrite par une ancienne version, disparaît.
+    let mut dated = wanted("tv/1");
+    let year = |level| (level, "DATE_RELEASED".to_owned());
+    dated.values.insert(year(50), "1999".into());
+    dated.values.insert(year(70), "1988".into());
+    let old = tagged_as(&copy, &dated);
+    assert!(contains(&old, "1988"));
+    dated.values.remove(&year(70));
+    let new = tagged(&old, &dated);
+    assert!(contains(&new, "1999") && !contains(&new, "1988"));
+
+    let other = tagged(&copy, &wanted("tv/2"));
+    assert!(!contains(&other, "gardé") && !contains(&other, "tv/1"));
+    assert!(contains(&other, "x265"));
+}
+
+#[test]
+fn adds_metadata_to_a_video_without_any() {
+    let mut bare = element(id::EBML, |_| {});
+    let segment = element(id::SEGMENT, |s| {
+        s.extend_from_slice(&element(id::INFO, |_| {}));
+        let tracks = element(id::TRACKS, |t| {
+            for number in 1..=3 {
+                t.extend_from_slice(&track(number, 2, "A_AAC", "fre", None));
+            }
+        });
+        s.extend_from_slice(&tracks);
+        let cluster = element(id::CLUSTER, |c| {
+            put_uint(c, id::TIMESTAMP, 0);
+            put(c, id::SIMPLE_BLOCK, &block(1, "son"));
+        });
+        s.extend_from_slice(&cluster);
+    });
+    bare.extend_from_slice(&segment);
+    let empty = Matroska.read(&world(&bare).source).unwrap().unwrap();
+    assert_eq!(empty.tags, VideoTags::default());
+    let copy = tagged(&bare, &wanted("tv/1"));
+    assert_eq!(tagged(&copy, &wanted("tv/1")), copy);
 }

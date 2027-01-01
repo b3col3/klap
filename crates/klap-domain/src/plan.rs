@@ -95,6 +95,31 @@ impl RenamePlan {
         }
     }
 
+    /// Plan qui refait des déplacements déjà connus. Une vidéo et les fichiers
+    /// qui la suivent restent ensemble : ils bougent tous ou pas du tout.
+    pub fn from_moves(moves: &[Move], occupied: impl Fn(&Path, &Path) -> bool) -> Self {
+        let mut requests: Vec<PlanRequest> = Vec::new();
+        for m in moves {
+            let leader = requests.iter_mut().find(|r| {
+                r.file.path.parent() == m.from.parent()
+                    && companion_destination(&r.file.path, &m.from, &r.destination).as_ref()
+                        == Some(&m.to)
+            });
+            match leader {
+                Some(request) => request.file.companions.push(m.from.clone()),
+                None => requests.push(PlanRequest {
+                    file: MediaFile {
+                        path: m.from.clone(),
+                        size: 0,
+                        companions: vec![],
+                    },
+                    destination: m.to.clone(),
+                }),
+            }
+        }
+        Self::build(requests, occupied)
+    }
+
     pub fn ready(&self) -> impl Iterator<Item = &PlanItem> {
         self.items.iter().filter(|i| i.status == PlanStatus::Ready)
     }

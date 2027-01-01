@@ -55,6 +55,33 @@ pub fn resolve_episodes(
         .collect()
 }
 
+/// Le même épisode dans la liste d'une autre source, quand aucun identifiant
+/// ne les relie : d'après sa date, seulement si elle est sans ambiguïté, ou
+/// d'après son numéro si les deux sources découpent pareillement la série
+/// jusque-là.
+pub fn counterpart<'a>(
+    episode: &Episode,
+    siblings: &[Episode],
+    others: &'a [Episode],
+) -> Option<&'a Episode> {
+    let special = episode.season == 0;
+    if let Some(date) = &episode.aired {
+        let same_day = |e: &&Episode| (e.season == 0) == special && e.aired.as_ref() == Some(date);
+        let mut found = others.iter().filter(same_day);
+        if let (Some(only), None) = (found.next(), found.next())
+            && siblings.iter().filter(same_day).count() == 1
+        {
+            return Some(only);
+        }
+    }
+    let size = |list: &[Episode], season| list.iter().filter(|e| e.season == season).count();
+    let alike = (1..=episode.season).all(|s| size(siblings, s) == size(others, s));
+    others
+        .iter()
+        .filter(|_| alike && !special)
+        .find(|e| (e.season, e.number) == (episode.season, episode.number))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -78,6 +105,8 @@ mod tests {
             number,
             absolute,
             title: None,
+            id: None,
+            aired: None,
         }
     }
 
@@ -115,5 +144,40 @@ mod tests {
         assert!(find(None, &[99], &known).is_err());
         assert!(find(Some(2), &[20], &known).is_err());
         assert_eq!(find(None, &[], &known), Err(EpisodeIssue::NoNumber));
+    }
+
+    #[test]
+    fn matches_episodes_of_another_source_only_when_certain() {
+        let dated = |season, number, date: &str| Episode {
+            aired: Some(date.into()),
+            ..episode(season, number, None)
+        };
+        // Bleach : la saison 17 de l'une est la saison 2 de l'autre.
+        let tvdb = [
+            dated(2, 1, "2005-03-01"),
+            dated(17, 1, "2022-10-11"),
+            dated(17, 2, "2022-10-18"),
+            dated(17, 3, "2023-07-08"),
+            dated(17, 4, "2023-07-08"),
+        ];
+        let tmdb = [
+            dated(1, 1, "2005-03-01"),
+            dated(2, 1, "2022-10-11"),
+            dated(2, 2, "2022-10-18"),
+            dated(2, 3, "2023-07-08"),
+        ];
+        let find = |episode: &Episode, from, to| {
+            counterpart(episode, from, to).map(|e: &Episode| (e.season, e.number))
+        };
+        assert_eq!(find(&tvdb[2], &tvdb, &tmdb), Some((2, 2)));
+        assert_eq!(find(&tmdb[2], &tmdb, &tvdb), Some((17, 2)));
+        assert_eq!(find(&tvdb[0], &tvdb, &tmdb), Some((1, 1)));
+        assert_eq!(find(&tvdb[3], &tvdb, &tmdb), None, "two episodes that day");
+        let undated = episode(2, 1, None);
+        assert_eq!(find(&undated, &tvdb, &tmdb), None, "the seasons differ");
+
+        // Diffusion d'un seul coup, mais même découpage partout.
+        let netflix = [dated(1, 1, "2017-12-01"), dated(1, 2, "2017-12-01")];
+        assert_eq!(find(&netflix[1], &netflix, &netflix), Some((1, 2)));
     }
 }

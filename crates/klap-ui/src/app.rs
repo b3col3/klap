@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     path::PathBuf,
     sync::{
         Arc,
@@ -34,9 +35,10 @@ use gpui_kit::{
     px,
 };
 use klap_application::{
-    Batch, Outcome, Progress as Advance, SecretKey, Settings, ThemeChoice, history,
+    Batch, EpisodeSource, Originals, Outcome, Progress as Advance, SecretKey, Settings,
+    ThemeChoice, history, needed_space,
 };
-use klap_domain::{MediaKind, MediaMatch};
+use klap_domain::{MediaKind, MediaMatch, ProviderId};
 use tokio::sync::{mpsc, watch};
 
 use crate::{
@@ -124,7 +126,7 @@ pub struct KlapApp {
     folder: Option<PathBuf>,
     scanning: bool,
     renaming: bool,
-    /// Réécriture des pistes en cours.
+    /// Copie de vidéos en cours.
     advance: Option<Advance>,
     cancel: Arc<AtomicBool>,
     reading_tracks: bool,
@@ -472,7 +474,7 @@ impl KlapApp {
         self.services.runtime.spawn_blocking(move || {
             for (index, video) in videos {
                 let info = match reader.read(&video) {
-                    Ok(Some(list)) => TrackInfo::Known(Tracks::new(list)),
+                    Ok(Some(content)) => TrackInfo::Known(Box::new(Tracks::new(content))),
                     Ok(None) => TrackInfo::Unsupported,
                     Err(error) => TrackInfo::Unreadable(error.to_string()),
                 };
@@ -653,9 +655,43 @@ impl KlapApp {
         }
     }
 
+    /// Source de l'œuvre affichée dans le panneau de détail.
+    pub fn current_provider(&self, cx: &App) -> Option<ProviderId> {
+        self.current_media(self.library.read(cx))
+            .map(|m| m.provider)
+    }
+
+    /// Dernier renommage de l'historique.
+    pub fn last_batch(&self) -> Option<u64> {
+        self.batches.last().map(|b| b.id)
+    }
+
     /// Un traitement est en cours : les choix ne doivent plus bouger.
     pub(crate) fn is_busy(&self) -> bool {
         self.renaming
+    }
+
+    /// Dossiers de rangement des types présents : « /vidéos/Films », ou
+    /// « /vidéos (Films, Séries) » s'il y en a plusieurs.
+    fn destination(&self, library: &Library) -> String {
+        let settings = &self.settings;
+        let mut kinds = MediaKind::ALL.to_vec();
+        kinds.retain(|&kind| library.count(Filter::Kind(kind)) > 0);
+        let roots: HashSet<PathBuf> = kinds
+            .iter()
+            .map(|&kind| settings.root_for(kind, &library.root))
+            .collect();
+        if let (1, Some(root)) = (roots.len(), roots.iter().next()) {
+            return root.display().to_string();
+        }
+        let root = settings.library_root.as_ref().unwrap_or(&library.root);
+        let folders = kinds.iter().map(|&kind| settings.folder(kind).trim());
+        let folders: Vec<_> = folders.filter(|f| !f.is_empty()).collect();
+        if folders.is_empty() {
+            root.display().to_string()
+        } else {
+            format!("{} ({})", root.display(), folders.join(", "))
+        }
     }
 
     fn can_rename(&self, cx: &App) -> bool {
@@ -681,21 +717,25 @@ impl KlapApp {
         };
         let title = tr_with(cx, title, &[("count", count(ready))]);
         let mut description = if self.settings.organize {
-            let root = self.settings.library_root.as_ref().unwrap_or(&library.root);
-            tr_with(cx, "confirm-organize", &[("path", text(root.display()))])
+            let path = text(self.destination(library));
+            tr_with(cx, "confirm-organize", &[("path", path)])
         } else {
             tr(cx, "confirm-in-place")
         };
         if !jobs.is_empty() {
             let removed = jobs.iter().map(|j| j.edit.remove.len()).sum();
-            let size = jobs.iter().map(|j| j.size).sum();
+            let tagged = jobs.iter().filter(|j| j.tags.is_some()).count();
+            let originals = self.settings.originals;
+            let size = needed_space(&jobs, originals);
             let tracks = tr_with(
                 cx,
                 "confirm-tracks",
                 &[
                     ("videos", count(jobs.len())),
+                    ("tags", count(tagged)),
                     ("tracks", count(removed)),
                     ("size", gigabytes(size, cx)),
+                    ("originals", fate(originals)),
                 ],
             );
             description = format!("{description} {tracks}").into();
@@ -724,6 +764,7 @@ impl KlapApp {
         let plan = library.ready_plan();
         let jobs = library.track_jobs();
         let process = self.services.process.clone();
+        let originals = self.settings.originals;
         self.renaming = true;
         self.cancel = Arc::default();
         let cancel = self.cancel.clone();
@@ -736,7 +777,7 @@ impl KlapApp {
             let progress = |advance| {
                 sender.send_replace(Some(advance));
             };
-            process.run(&plan, &jobs, &progress, &cancel)
+            process.run(&plan, &jobs, originals, &progress, &cancel)
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = job.await;
@@ -777,7 +818,11 @@ impl KlapApp {
                 }
                 if !cleaned.is_empty() {
                     let done = count(cleaned.len());
-                    let message = tr_with(cx, "tracks-done", &[("count", done)]);
+                    let message = tr_with(
+                        cx,
+                        "tracks-done",
+                        &[("count", done), ("originals", fate(originals))],
+                    );
                     window.push_notification(Notification::success(message), cx);
                 }
                 let report = report.rename;
@@ -835,7 +880,7 @@ impl KlapApp {
     }
 
     pub(crate) fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.renaming || self.scanning {
+        if self.is_moving() {
             return;
         }
         self.renaming = true;
@@ -877,6 +922,63 @@ impl KlapApp {
             });
         })
         .detach();
+    }
+
+    /// Refait un renommage annulé.
+    pub(crate) fn redo(&mut self, batch: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_moving() {
+            return;
+        }
+        self.renaming = true;
+        cx.notify();
+        let redo = self.services.redo.clone();
+        let job = self
+            .services
+            .runtime
+            .spawn_blocking(move || redo.run(batch));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = job.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.renaming = false;
+                match result {
+                    Ok(Ok(report)) => {
+                        let report = report.unwrap_or_default();
+                        let known =
+                            this.update_library(cx, |library| library.relocate(&report.moves));
+                        if known && report.failures.is_empty() {
+                            this.refresh_preview(cx);
+                        } else {
+                            this.rescan(window, cx);
+                        }
+                        if let Some((path, error)) = report.failures.first() {
+                            let first = format!("{} — {error}", path.display());
+                            let failures = count(report.failures.len());
+                            let message = tr_with(
+                                cx,
+                                "rename-failures",
+                                &[("count", failures), ("first", text(first))],
+                            );
+                            this.notify_error(message.into(), window, cx);
+                        }
+                        if !report.moves.is_empty() {
+                            let moved = count(report.moves.len());
+                            let message = tr_with(cx, "redone", &[("count", moved)]);
+                            window.push_notification(Notification::success(message), cx);
+                        }
+                    }
+                    Ok(Err(error)) => this.notify_error(error.to_string(), window, cx),
+                    Err(error) => this.notify_error(error.to_string(), window, cx),
+                }
+                this.load_history(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Vrai pendant une analyse ou un renommage : aucun fichier ne doit bouger.
+    pub(crate) fn is_moving(&self) -> bool {
+        self.renaming || self.scanning
     }
 
     fn load_history(&mut self, cx: &mut Context<Self>) {
@@ -1006,31 +1108,28 @@ impl KlapApp {
     }
 
     fn render_key_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.services
-            .secrets
-            .get(SecretKey::Tmdb)
-            .is_none()
-            .then(|| {
-                h_flex()
-                    .mx_4()
-                    .mb_3()
-                    .gap_3()
-                    .items_center()
-                    .child(
-                        div().flex_1().child(
-                            Alert::warning("key-missing", tr(cx, "key-missing-text"))
-                                .title(tr(cx, "key-missing-title")),
-                        ),
-                    )
-                    .child(
-                        Button::new("add-key")
-                            .label(tr(cx, "key-missing-action"))
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.set_page(Page::Settings, cx)),
-                            ),
-                    )
-                    .into_any_element()
-            })
+        let used = MediaKind::ALL.map(|kind| self.settings.source(kind));
+        (used.contains(&EpisodeSource::Tmdb)
+            && self.services.secrets.get(SecretKey::Tmdb).is_none())
+        .then(|| {
+            h_flex()
+                .mx_4()
+                .mb_3()
+                .gap_3()
+                .items_center()
+                .child(
+                    div().flex_1().child(
+                        Alert::warning("key-missing", tr(cx, "key-missing-text"))
+                            .title(tr(cx, "key-missing-title")),
+                    ),
+                )
+                .child(
+                    Button::new("add-key")
+                        .label(tr(cx, "key-missing-action"))
+                        .on_click(cx.listener(|this, _, _, cx| this.set_page(Page::Settings, cx))),
+                )
+                .into_any_element()
+        })
     }
 
     fn render_welcome(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1119,9 +1218,9 @@ impl KlapApp {
     fn render_footer(&self, cx: &mut Context<Self>) -> Div {
         let library = self.library.read(cx);
         let organize = self.settings.organize;
-        let root = self.settings.library_root.as_ref().unwrap_or(&library.root);
         let hint = if organize {
-            tr_with(cx, "organize-into", &[("path", text(root.display()))])
+            let path = text(self.destination(library));
+            tr_with(cx, "organize-into", &[("path", path)])
         } else {
             tr(cx, "organize-off")
         };
@@ -1246,6 +1345,14 @@ impl Drop for KlapApp {
 }
 
 /// Taille lisible, avec une décimale : « 2,4 ».
+/// Variante de texte selon le sort des originaux.
+fn fate(originals: Originals) -> FluentValue<'static> {
+    text(match originals {
+        Originals::Delete => "delete",
+        Originals::Trash => "trash",
+    })
+}
+
 fn gigabytes(size: u64, cx: &App) -> FluentValue<'static> {
     let tenths = size.div_ceil(100_000_000);
     let comma = tr(cx, "decimal-separator");

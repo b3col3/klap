@@ -14,6 +14,10 @@ impl Trash for SystemTrash {
         }
         trash::delete(path).map_err(PortError::new)
     }
+
+    fn delete(&self, path: &Path) -> Result<(), PortError> {
+        std::fs::remove_file(path).map_err(PortError::new)
+    }
 }
 
 /// Dans un flatpak, `XDG_DATA_HOME` est propre à l'application : la corbeille

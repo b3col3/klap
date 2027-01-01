@@ -8,8 +8,8 @@ use std::{
 };
 
 use klap_application::{
-    ApplyRenamePlan, ApplyReport, BuildRenamePlan, JournalEvent, PreviewInput, RenameJournal,
-    ScanLibrary, ScannedFile, Settings, UndoRename, history,
+    ApplyRenamePlan, ApplyReport, BuildRenamePlan, JournalEvent, PreviewInput, RedoRename,
+    RenameJournal, ScanLibrary, ScannedFile, Settings, UndoRename, history,
 };
 use klap_domain::{
     Episode, Identification, MediaKind, MediaMatch, PlanStatus, ProviderId, RenamePlan,
@@ -98,6 +98,14 @@ impl World {
         assert_eq!(report.failures, []);
         report.restored
     }
+
+    /// Refait le dernier lot annulé.
+    fn redo(&self) -> Option<ApplyReport> {
+        let batches = history(self.journal.read().unwrap());
+        let batch = batches.iter().rfind(|b| b.can_redo())?.id;
+        let redo = RedoRename::new(Arc::new(DiskMover), self.journal.clone());
+        Some(redo.run(batch).unwrap().expect("a batch to redo"))
+    }
 }
 
 fn identified(file: &ScannedFile, title: &str) -> Identification {
@@ -113,6 +121,7 @@ fn identified(file: &ScannedFile, title: &str) -> Identification {
             year: file.parsed.year,
             overview: None,
             poster_url: None,
+            links: klap_domain::Links::default(),
         },
         kind,
         episodes: file
@@ -124,6 +133,8 @@ fn identified(file: &ScannedFile, title: &str) -> Identification {
                 number,
                 absolute: None,
                 title: Some(format!("Titre {number}")),
+                id: None,
+                aired: None,
             })
             .collect(),
     }
@@ -146,14 +157,11 @@ fn organizes_then_restores_the_exact_original_tree() {
     let report = world.apply(&plan);
     assert_eq!((report.renamed.len(), report.failures.len()), (2, 0));
     let after = world.tree();
-    assert_eq!(after["The Matrix (1999)/The Matrix (1999).mkv"], FILES[0]);
-    assert_eq!(
-        after["The Matrix (1999)/The Matrix (1999).fr.srt"],
-        FILES[1]
-    );
+    assert_eq!(after["Films/The Matrix (1999).mkv"], FILES[0]);
+    assert_eq!(after["Films/The Matrix (1999).fr.srt"], FILES[1]);
     let episode = after.iter().find(|(name, _)| {
         name.to_lowercase()
-            .ends_with("saison 01/dark - s01e02 - titre 2.mkv")
+            .ends_with("saison 01/dark - s01-e02 - titre 2.mkv")
     });
     assert_eq!(episode.unwrap().1, FILES[2]);
 
@@ -161,6 +169,51 @@ fn organizes_then_restores_the_exact_original_tree() {
     assert_eq!(world.tree(), before);
     let undo = UndoRename::new(Arc::new(DiskMover), world.journal.clone());
     assert!(undo.run().unwrap().is_none());
+
+    // Refaire, puis annuler de nouveau.
+    let report = world.redo().unwrap();
+    assert_eq!((report.moves.len(), report.failures.len()), (3, 0));
+    assert_eq!(world.tree(), after);
+    assert!(world.redo().is_none(), "only once");
+    assert_eq!(world.undo(), 3);
+    assert_eq!(world.tree(), before);
+}
+
+#[test]
+fn redoing_never_overwrites_and_can_be_finished_later() {
+    let world = World::new(&FILES);
+    let plan = world.plan(&Settings::default(), |f| identified(f, &f.parsed.title));
+    world.apply(&plan);
+    let after = world.tree();
+    world.undo();
+
+    // Le nom du sous-titre est pris : le film l'attend, l'épisode avance.
+    let taken = world.root().join("Films/The Matrix (1999).fr.srt");
+    fs::create_dir_all(taken.parent().unwrap()).unwrap();
+    fs::write(&taken, "intrus").unwrap();
+    let report = world.redo().unwrap();
+    assert_eq!((report.moves.len(), report.failures.len()), (1, 1));
+    assert_eq!(fs::read_to_string(&taken).unwrap(), "intrus");
+    assert!(world.root().join(FILES[0]).exists() && world.root().join(FILES[1]).exists());
+
+    fs::remove_file(&taken).unwrap();
+    assert_eq!(world.redo().unwrap().failures, []);
+    assert_eq!(world.tree(), after);
+    assert!(world.redo().is_none());
+}
+
+#[test]
+fn redoing_reports_a_missing_file() {
+    let world = World::new(&["a.mkv"]);
+    let settings = Settings {
+        organize: false,
+        ..Settings::default()
+    };
+    world.apply(&world.plan(&settings, |f| identified(f, "b")));
+    world.undo();
+    fs::remove_file(world.root().join("a.mkv")).unwrap();
+    let report = world.redo().unwrap();
+    assert_eq!((report.moves.len(), report.failures.len()), (0, 1));
 }
 
 #[test]
@@ -174,7 +227,7 @@ fn without_organizing_files_stay_in_their_folder() {
     world.apply(&world.plan(&settings, |f| identified(f, "X")));
     let after = world.tree();
     assert_eq!(after["X (1999).mkv"], FILES[0]);
-    assert_eq!(after["dl/X - S01E02 - Titre 2.mkv"], FILES[2]);
+    assert_eq!(after["dl/X - S01-E02 - Titre 2.mkv"], FILES[2]);
 }
 
 #[test]
@@ -210,6 +263,8 @@ fn swaps_names_and_changes_case() {
     );
     world.undo();
     assert_eq!(world.tree(), before);
+    assert_eq!(world.redo().unwrap().failures, []);
+    assert_eq!(world.tree(), after);
 }
 
 #[test]

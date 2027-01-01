@@ -1,23 +1,25 @@
-use std::sync::Arc;
-
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Div, Entity, Image, ImageFormat,
-    InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Task, Window,
+    AnyElement, App, AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement,
+    ObjectFit, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, Subscription, Task, Window,
     component::{
-        ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _,
-        button::Button,
+        ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
+        WindowExt as _,
+        button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         h_flex,
         input::{Input, InputEvent, InputState},
+        notification::Notification,
         radio::{Radio, RadioGroup},
+        tab::{Tab, TabBar},
         v_flex,
     },
     div, img,
     prelude::FluentBuilder as _,
     px,
 };
-use klap_domain::{MediaKind, MediaMatch};
+use klap_application::EpisodeSource;
+use klap_domain::{MediaKind, MediaMatch, ProviderId};
 
 use crate::{
     app::KlapApp,
@@ -25,7 +27,20 @@ use crate::{
     i18n::{count, text, tr, tr_with},
     library::{Entry, Library, Row, Status},
     messages::{explanation, kind_label, provider_error},
+    sheet::fetch_poster,
 };
+
+/// Partie basse du panneau ; elle ne change pas d'un fichier à l'autre.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DetailTab {
+    Search,
+    Tracks,
+}
+
+impl DetailTab {
+    const ALL: [(Self, &'static str); 2] =
+        [(Self::Search, "tab-search"), (Self::Tracks, "tab-tracks")];
+}
 
 /// Champs du panneau de détail.
 pub struct DetailForm {
@@ -33,6 +48,10 @@ pub struct DetailForm {
     season: Entity<InputState>,
     episodes: Entity<InputState>,
     searching: bool,
+    tab: DetailTab,
+    /// `AniList` choisi pour les recherches de ce fichier. Les autres sources,
+    /// qui servent aussi à l'identification, sont gardées dans la ligne.
+    anilist: bool,
     /// Le choix fait sur un épisode vaut pour toute sa série.
     whole_series: bool,
     _subscriptions: Vec<Subscription>,
@@ -63,6 +82,8 @@ impl DetailForm {
             season,
             episodes,
             searching: false,
+            tab: DetailTab::Search,
+            anilist: false,
             whole_series: true,
             _subscriptions: subscriptions,
         }
@@ -112,6 +133,7 @@ impl KlapApp {
             self.detail.whole_series = true;
         }
         self.detail.searching = false;
+        self.detail.anilist = false;
         self.lookup_task = Task::ready(());
         let library = self.library.read(cx);
         let (title, season, episodes) = match entry {
@@ -153,7 +175,7 @@ impl KlapApp {
         }
     }
 
-    fn current_media<'a>(&self, library: &'a Library) -> Option<&'a MediaMatch> {
+    pub(crate) fn current_media<'a>(&self, library: &'a Library) -> Option<&'a MediaMatch> {
         match self.current? {
             Entry::Group(group) => library.group_media(group),
             Entry::File(index) => library.row(index)?.identification().map(|i| &i.media),
@@ -173,26 +195,20 @@ impl KlapApp {
             return;
         }
         self.poster = None;
-        let images = self.services.images.clone();
-        let wanted = url.clone();
-        let job = self
-            .services
-            .runtime
-            .spawn(async move { images.fetch(&wanted).await });
+        let poster = fetch_poster(&self.services, url.clone());
         self.poster_task = cx.spawn(async move |this, cx| {
-            let Ok(Some(bytes)) = job.await else { return };
-            let format = if bytes.starts_with(b"\x89PNG") {
-                ImageFormat::Png
-            } else if bytes.starts_with(b"RIFF") {
-                ImageFormat::Webp
-            } else {
-                ImageFormat::Jpeg
-            };
+            let Some(image) = poster.await else { return };
             let _ = this.update(cx, |this, cx| {
-                this.poster = Some((url, Arc::new(Image::from_bytes(format, bytes))));
+                this.poster = Some((url, image));
                 cx.notify();
             });
         });
+    }
+
+    /// Retient une œuvre pour la sélection.
+    pub(crate) fn choose_media(&mut self, media: MediaMatch, cx: &mut Context<Self>) {
+        let targets = self.targets(cx);
+        self.identify_rows(&targets, Some(media), cx);
     }
 
     fn set_kind(&mut self, kind: MediaKind, window: &mut Window, cx: &mut Context<Self>) {
@@ -243,13 +259,14 @@ impl KlapApp {
         let Some(kind) = kind.filter(|_| !title.trim().is_empty()) else {
             return;
         };
+        let source = self.source(kind, cx);
         self.detail.searching = true;
         cx.notify();
         let identify = self.services.identify.clone();
         let settings = self.settings.clone();
         let job = self.services.runtime.spawn(async move {
             identify
-                .search_manually(&title, kind, locked, &settings)
+                .search_manually(&title, kind, locked, source, &settings)
                 .await
         });
         self.lookup_task = cx.spawn_in(window, async move |this, cx| {
@@ -274,6 +291,164 @@ impl KlapApp {
                 cx.notify();
             });
         });
+    }
+
+    /// Source des recherches lancées depuis le panneau.
+    fn source(&self, kind: MediaKind, cx: &App) -> ProviderId {
+        if self.detail.anilist && kind == MediaKind::Anime {
+            return ProviderId::AniList;
+        }
+        let first = self.targets(cx).first().copied();
+        let row = first.and_then(|i| self.library.read(cx).row(i));
+        row.and_then(|r| r.source)
+            .unwrap_or(self.settings.source(kind))
+            .provider()
+    }
+
+    /// Cherche le titre affiché chez une autre source, pour ces fichiers
+    /// seulement.
+    fn set_source(&mut self, source: ProviderId, window: &mut Window, cx: &mut Context<Self>) {
+        self.detail.anilist = source == ProviderId::AniList;
+        self.remember_source(source, cx);
+        self.search_title(window, cx);
+        cx.notify();
+    }
+
+    /// Garde la source des prochaines identifications des mêmes fichiers.
+    fn remember_source(&mut self, source: ProviderId, cx: &mut Context<Self>) {
+        let source = match source {
+            ProviderId::Tmdb => EpisodeSource::Tmdb,
+            ProviderId::Tvdb => EpisodeSource::Tvdb,
+            ProviderId::AniList => return,
+        };
+        let targets = self.targets(cx);
+        self.library.update(cx, |library, _| {
+            for index in targets {
+                if let Some(row) = library.row_mut(index) {
+                    row.source = Some(source);
+                }
+            }
+        });
+    }
+
+    /// Remplace l'œuvre choisie par la même chez une autre source.
+    fn switch_source(
+        &mut self,
+        media: MediaMatch,
+        target: ProviderId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.detail.searching = true;
+        cx.notify();
+        let identify = self.services.identify.clone();
+        let settings = self.settings.clone();
+        let targets = self.targets(cx);
+        let job = self
+            .services
+            .runtime
+            .spawn(async move { identify.switch_source(&media, target, &settings).await });
+        self.lookup_task = cx.spawn_in(window, async move |this, cx| {
+            let result = job.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.detail.searching = false;
+                match result {
+                    Ok(Ok(Some(found))) => {
+                        this.detail.anilist = false;
+                        this.remember_source(target, cx);
+                        this.identify_rows(&targets, Some(found), cx);
+                    }
+                    Ok(Ok(None)) => {
+                        let source = [("provider", text(target.label()))];
+                        let message = tr_with(cx, "detail-no-link", &source);
+                        window.push_notification(Notification::info(message), cx);
+                    }
+                    Ok(Err(error)) => {
+                        let message = provider_error(&error, cx);
+                        this.notify_error(message.into(), window, cx);
+                    }
+                    Err(error) => this.notify_error(error.to_string(), window, cx),
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    fn render_tabs(&self, cx: &mut Context<Self>) -> TabBar {
+        let selected = DetailTab::ALL.iter().position(|t| t.0 == self.detail.tab);
+        TabBar::new("detail-tabs")
+            .underline()
+            .children(DetailTab::ALL.map(|(_, key)| Tab::new().label(tr(cx, key))))
+            .selected_index(selected.unwrap_or_default())
+            .on_click(cx.listener(|this, index: &usize, _, cx| {
+                this.detail.tab = DetailTab::ALL[*index].0;
+                cx.notify();
+            }))
+    }
+
+    fn render_kind(&self, kind: MediaKind, cx: &mut Context<Self>) -> Div {
+        v_flex()
+            .gap_2()
+            .child(section_title(tr(cx, "detail-kind")))
+            .child(
+                RadioGroup::horizontal("detail-kind")
+                    .children(
+                        MediaKind::ALL
+                            .map(|k| Radio::new(kind_label(k, cx)).label(kind_label(k, cx))),
+                    )
+                    .selected_index(MediaKind::ALL.iter().position(|k| *k == kind))
+                    .on_change(cx.listener(|this, index: &usize, window, cx| {
+                        this.set_kind(MediaKind::ALL[*index], window, cx);
+                    })),
+            )
+    }
+
+    fn render_source(
+        &self,
+        kind: MediaKind,
+        chosen: Option<&MediaMatch>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        // AniList ne connaît que les animes.
+        let sources: Vec<ProviderId> = [ProviderId::Tmdb, ProviderId::Tvdb]
+            .into_iter()
+            .chain((kind == MediaKind::Anime).then_some(ProviderId::AniList))
+            .collect();
+        let current = self.source(kind, cx);
+        let selected = sources.iter().position(|s| *s == current);
+        // AniList ne publie pas les identifiants des autres sources.
+        let other = chosen.and_then(|media| match media.provider {
+            ProviderId::Tmdb => Some((media.clone(), ProviderId::Tvdb)),
+            ProviderId::Tvdb => Some((media.clone(), ProviderId::Tmdb)),
+            ProviderId::AniList => None,
+        });
+        let switch = other.map(|(media, target)| {
+            let label = tr_with(cx, "detail-switch", &[("provider", text(target.label()))]);
+            Button::new("switch-source")
+                .small()
+                .label(label)
+                .disabled(self.detail.searching || self.is_busy())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.switch_source(media.clone(), target, window, cx);
+                }))
+        });
+        v_flex()
+            .gap_2()
+            .child(section_title(tr(cx, "detail-source")))
+            .child(
+                RadioGroup::horizontal("detail-source")
+                    .children(
+                        sources
+                            .iter()
+                            .map(|s| Radio::new(s.label()).label(s.label())),
+                    )
+                    .selected_index(selected)
+                    .on_change(cx.listener(move |this, index: &usize, window, cx| {
+                        this.set_source(sources[*index], window, cx);
+                    })),
+            )
+            // Dans sa propre ligne, pour ne pas prendre toute la largeur.
+            .children(switch.map(|button| h_flex().child(button)))
     }
 
     pub(crate) fn render_detail(&self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -347,25 +522,20 @@ impl KlapApp {
                         })),
                 )
             })
-            .child(
-                v_flex()
-                    .gap_2()
-                    .child(section_title(tr(cx, "detail-kind")))
-                    .child(
-                        RadioGroup::horizontal("detail-kind")
-                            .children(
-                                MediaKind::ALL.map(|k| {
-                                    Radio::new(kind_label(k, cx)).label(kind_label(k, cx))
-                                }),
-                            )
-                            .selected_index(MediaKind::ALL.iter().position(|k| *k == kind))
-                            .on_change(cx.listener(|this, index: &usize, window, cx| {
-                                this.set_kind(MediaKind::ALL[*index], window, cx);
-                            })),
-                    ),
-            )
-            .child(self.render_candidates(&candidates, media.as_ref(), kind, searching, cx))
-            .child(self.render_tracks(cx))
+            .child(self.render_tabs(cx))
+            .map(|this| match self.detail.tab {
+                DetailTab::Search => this
+                    .child(self.render_kind(kind, cx))
+                    .child(self.render_source(kind, media.as_ref(), cx))
+                    .child(self.render_candidates(
+                        &candidates,
+                        media.as_ref(),
+                        kind,
+                        searching,
+                        cx,
+                    )),
+                DetailTab::Tracks => this.child(self.render_tracks(cx)),
+            })
             .into_any_element()
     }
 
@@ -485,8 +655,7 @@ impl KlapApp {
             .iter()
             .enumerate()
             .map(|(ix, media)| {
-                let active =
-                    chosen.is_some_and(|c| c.id == media.id && c.provider == media.provider);
+                let active = chosen.is_some_and(|c| c.is_same(media));
                 self.render_candidate(ix, media, active, cx)
             })
             .collect();
@@ -543,7 +712,8 @@ impl KlapApp {
             .chain([kind_label(media.kind, cx).to_string()])
             .chain([media.provider.label().to_owned()])
             .collect();
-        let choice = media.clone();
+        let (choice, shown, opened) = (media.clone(), media.clone(), media.clone());
+        let view = tr(cx, "sheet-view");
         h_flex()
             .gap_2()
             .p_2()
@@ -559,12 +729,33 @@ impl KlapApp {
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .child(div().text_sm().font_medium().child(media.title.clone()))
+                    .items_start()
+                    .gap_1()
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(facts.join(" · ")),
+                        v_flex()
+                            .id(("candidate", ix))
+                            .w_full()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_sheet(&shown, active, window, cx);
+                            }))
+                            .child(div().text_sm().font_medium().child(media.title.clone()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(facts.join(" · ")),
+                            ),
+                    )
+                    .child(
+                        Button::new(("sheet", ix))
+                            .link()
+                            .xsmall()
+                            .accessibility_label(format!("{view} : {}", media.title))
+                            .label(view)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_sheet(&opened, active, window, cx);
+                            })),
                     ),
             )
             .child(if active {
@@ -582,8 +773,7 @@ impl KlapApp {
                     .accessibility_label(format!("{label} : {}", media.title))
                     .label(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let targets = this.targets(cx);
-                        this.identify_rows(&targets, Some(choice.clone()), cx);
+                        this.choose_media(choice.clone(), cx);
                     }))
                     .into_any_element()
             })

@@ -1,6 +1,7 @@
 //! Adaptateurs concrets des ports de `klap-application`.
 
 mod app_menu;
+mod backend;
 mod cache;
 mod files;
 mod images;
@@ -15,6 +16,7 @@ mod settings;
 mod trash;
 
 pub use app_menu::DesktopMenu;
+pub use backend::{Backend, Desktop};
 pub use cache::DiskCache;
 pub use files::DiskMover;
 pub use images::HttpImages;

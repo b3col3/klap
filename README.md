@@ -2,7 +2,8 @@
 
 Klap liste les films, séries et animes d'un dossier, retrouve leurs titres sur
 TMDB, TVDB et AniList, puis les renomme selon un format que vous choisissez.
-Application de bureau en Rust pour Linux, Windows et macOS.
+Application de bureau en Rust pour Linux, Windows et macOS, avec une version en
+ligne de commande.
 
 - **Rien n'est modifié sans votre accord** : aperçu, confirmation, annulation.
 - **Aucun fichier n'est écrasé** : un nom déjà pris bloque la ligne concernée.
@@ -19,13 +20,12 @@ sudo dnf install gcc pkgconf-pkg-config fontconfig-devel wayland-devel \
 cargo run --release -p klap-app
 ```
 
-Au premier lancement, ajoutez une clé TMDB (gratuite) dans **Réglages**. TVDB est
-facultatif et AniList ne demande pas de clé. Les clés sont gardées dans le
-trousseau du système. `KLAP_TMDB_KEY`, `KLAP_TVDB_KEY` et `KLAP_TVDB_PIN` les
-remplacent si elles sont définies.
+Au premier lancement, ajoutez une clé TMDB (gratuite) dans **Réglages**, ou
+choisissez TVDB comme source : TVDB et AniList ne demandent pas de clé. La clé est
+gardée dans le trousseau du système. `KLAP_TMDB_KEY` la remplace si elle est définie.
 
 Sous Linux, il faut un service de trousseau : oo7, gnome-keyring, ou KWallet avec
-l'API Secret Service activée. Sans lui, les clés sont oubliées à la fermeture.
+l'API Secret Service activée. Sans lui, la clé est oubliée à la fermeture.
 Sous COSMIC (Fedora), oo7 est fourni mais peut être désactivé. Pour l'activer,
 lancez cette commande, puis reconnectez-vous avec votre mot de passe :
 
@@ -39,14 +39,34 @@ Une AppImage n'installe rien : la fenêtre a donc une icône générique sous Wa
 **Réglages → Menu des applications → Ajouter au menu** installe le lanceur et
 l'icône dans `~/.local/share`. **Retirer du menu** les supprime.
 
+## Sources
+
+La source de chaque type se règle dans **Réglages**. Dans l'onglet **Recherche** du
+panneau de détail, vous pouvez en changer pour une vidéo ou une série. **Utiliser
+la fiche TMDB** ou **TVDB** y retrouve la même œuvre par ses identifiants.
+
+Les deux sources ne découpent pas toujours les saisons pareillement : `Bleach S17E42`
+sur TVDB est l'épisode `S02E42` de TMDB. Klap relie les épisodes par leur identifiant,
+sinon par leur date de diffusion ou un découpage identique, et utilise les numéros de
+la source choisie. Dans le doute, la vidéo reste à vérifier.
+
+Klap lit TVDB sur son site public, sans clé. À savoir :
+
+- Ces adresses ne sont pas documentées : un changement du site peut bloquer cette
+  source jusqu'à une mise à jour de Klap. Une page incomprise donne une erreur,
+  jamais un faux résultat.
+- Les titres traduits demandent une page par épisode, à une requête par seconde.
+  Ils sont ensuite gardés en cache.
+- Les conditions de TVDB réservent son site à un usage personnel et non commercial.
+
 ## Format des noms
 
 `/` crée un dossier. Une partie entre `<` et `>` disparaît si l'une de ses
 variables est vide.
 
 ```
-{title}< ({year})>/{title}< ({year})>
-{series}/Saison {season:02}/{series} - S{season:02}E{episode:02}< - {title}>
+{title}< ({year})>
+{series}/Saison {season:02}/{series} - S{season:02}-E{episode:02}< - {title}>
 ```
 
 | Variable | Contenu |
@@ -57,27 +77,63 @@ variables est vide.
 | `{season}`, `{episode}`, `{absolute}` | Numéros ; `:02` ajoute des zéros |
 | `{resolution}`, `{source}`, `{codec}`, `{group}` | Lus dans le nom d'origine |
 
+Chaque type a son dossier, **Films**, **Séries** ou **Animes**, dans le dossier
+ouvert ou dans celui choisi dans **Réglages**. Ces noms sont modifiables.
+
 Klap liste les vidéos placées directement dans le dossier ouvert. Cochez
 **Inclure les sous-dossiers** pour voir aussi les autres, dont celles déjà rangées.
 
 La case **Ranger dans des dossiers** est cochée par défaut. Décochée, seule la
 dernière partie du format sert et chaque fichier reste dans son dossier.
 
+## Métadonnées
+
+Klap inscrit dans les fichiers MKV et WebM le titre, la série, la saison, l'épisode,
+l'année de sortie du film ou de diffusion de l'épisode, le résumé et les identifiants TMDB, TVDB et IMDB connus. Les autres
+étiquettes sont conservées. Les autres formats sont seulement renommés.
+
+**Chaque vidéo à compléter est recopiée en entier**, ce qui peut être long. Une vidéo déjà à jour n'est pas recopiée. Pour
+seulement renommer, décochez **Compléter les métadonnées des vidéos** dans
+**Réglages**.
+
 ## Pistes audio et sous-titres
 
 Dans **Réglages**, choisissez pour les films, les séries et les animes les langues
 à garder et celle à lancer par défaut. Le panneau de détail permet une exception
-par vidéo ou par série. Sans réglage ni choix, aucune vidéo n'est modifiée.
+par vidéo ou par série. Sans réglage ni choix, toutes les pistes sont gardées.
 
 - Les fichiers MKV et WebM sont pris en charge, sans programme externe. Rien n'est
   réencodé : les pistes gardées sont recopiées telles quelles.
-- La copie est relue et comparée avant de remplacer la vidéo. L'original part à la
-  corbeille, qu'il faut vider pour récupérer la place.
+- La copie est relue et comparée avant de remplacer la vidéo. L'original est
+  ensuite supprimé. **Réglages → Originaux des vidéos recopiées** permet de le mettre
+  plutôt à la corbeille, qu'il faut alors vider pour récupérer la place.
 - Il reste toujours au moins une piste audio, et rien n'est retiré si aucune piste
   n'est dans les langues voulues.
-- **Annuler** rétablit les noms, pas les pistes : reprenez l'original dans la
-  corbeille.
+- **Annuler** rétablit les noms, pas les pistes ni les métadonnées.
+  L'original ne peut être repris que s'il est dans la corbeille.
 - Les exceptions faites à la main sont oubliées quand on rouvre le dossier.
+
+## Ligne de commande
+
+`klap-cli` utilise les réglages, la clé et l'historique de l'application.
+
+```sh
+klap-cli apercu ~/Vidéos --sous-dossiers   # montre les nouveaux noms, ne modifie rien
+klap-cli renommer ~/Vidéos                 # montre le plan, puis demande confirmation
+klap-cli renommer ~/Vidéos --oui --source tvdb --sans-metadonnees
+klap-cli renommer ~/Vidéos --originaux corbeille
+klap-cli chercher "Dark" --type serie
+klap-cli historique
+klap-cli annuler
+klap-cli retablir                          # refait le dernier renommage annulé
+```
+
+`klap-cli renommer --help` liste toutes les options. `--json` donne une sortie pour
+les scripts. Codes de sortie : 0 tout est fait, 1 erreur, 2 des vidéos sont à
+vérifier ; celles-ci restent en place.
+
+Le deb et le rpm installent les deux programmes. Avec Flatpak :
+`flatpak run --command=klap-cli app.klap.Klap apercu ~/Vidéos`.
 
 ## Raccourcis
 
@@ -98,15 +154,17 @@ Sous macOS, `Cmd` remplace `Ctrl`.
 ```
 klap-app ──► klap-ui ─────────────► klap-application ──► klap-domain
     └──────► klap-infrastructure ─────────┘
+klap-cli ───────────┘
 ```
 
 | Crate | Rôle |
 |---|---|
 | `klap-domain` | Règles pures : formats, correspondance, épisodes, conflits |
 | `klap-application` | Cas d'usage et ports (traits) |
-| `klap-infrastructure` | Disque, API, cache, trousseau, journal |
+| `klap-infrastructure` | Disque, sources, cache, trousseau, journal, assemblage |
 | `klap-ui` | Vues GPUI et traductions |
-| `klap-app` | Assemblage et binaire `klap` |
+| `klap-app` | Binaire `klap` |
+| `klap-cli` | Binaire `klap-cli` |
 
 Pour ajouter une source, implémentez `MetadataProvider`. Pour changer d'IHM, seules
 `klap-ui` et `klap-app` sont à remplacer.
@@ -119,7 +177,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 # Parcours de l'IHM hors écran, avec une image par étape :
 KLAP_SCREENSHOTS=captures cargo test -p klap-app --test screens
-# Appels réels aux sources (réseau ; clés lues dans KLAP_TMDB_KEY et KLAP_TVDB_KEY) :
+# Appels réels aux sources (réseau ; clé lue dans KLAP_TMDB_KEY) :
 cargo test -p klap-infrastructure --test live -- --ignored
 ```
 

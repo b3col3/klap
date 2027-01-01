@@ -50,6 +50,7 @@ build() {
   step "Vérifications"
   in_container '
     cargo fmt --all --check
+    appstreamcli validate --no-net packaging/flatpak/*.metainfo.xml
     cargo clippy --workspace --all-targets --locked -- -D warnings
     cargo test --workspace --locked
     KLAP_SCREENSHOTS=/tmp/screens cargo test -p klap-app --test screens --locked'
@@ -57,15 +58,15 @@ build() {
   step "AppImage, deb et rpm"
   in_container '
     rm -rf target/packages target/generate-rpm
-    cargo build --release --locked -p klap-app
+    cargo build --release --locked -p klap-app -p klap-cli
     cargo packager --release --packages klap --formats deb,appimage --out-dir /src/target/packages
     cargo generate-rpm -p crates/klap-app --auto-req disabled
     cp target/packages/*.deb target/packages/*.AppImage target/generate-rpm/*.rpm /dist/
-    install -m755 target/release/klap /dist/klap'
+    install -m755 target/release/klap target/release/klap-cli /dist/'
 
   step "Flatpak"
   flatpak_bundle
-  rm "$dist/klap"
+  rm "$dist/klap" "$dist/klap-cli"
 
   (cd "$dist" && sha256sum -- * >SHA256SUMS.tmp && mv SHA256SUMS.tmp SHA256SUMS)
   step "Paquets dans $dist"
@@ -82,6 +83,7 @@ flatpak_bundle() {
   on_host flatpak build-init "${app#/run/host}" "$APP_ID" \
     org.freedesktop.Sdk org.freedesktop.Platform "$RUNTIME"
   install -Dm755 "$dist/klap" "$app/files/bin/klap"
+  install -Dm755 "$dist/klap-cli" "$app/files/bin/klap-cli"
   install -Dm644 "packaging/flatpak/$APP_ID.desktop" \
     "$app/files/share/applications/$APP_ID.desktop"
   install -Dm644 "packaging/flatpak/$APP_ID.metainfo.xml" \
@@ -91,6 +93,13 @@ flatpak_bundle() {
     install -Dm644 "packaging/icon-$size.png" \
       "$app/files/share/icons/hicolor/${size}x$size/apps/$APP_ID.png"
   done
+  # Catalogue où les logithèques (Bazaar, GNOME Logiciels) lisent le nom et
+  # l'icône. Sans lui, elles affichent l'identifiant.
+  on_host podman run --rm --security-opt label=disable -v "${app#/run/host}/files:/app" \
+    "$IMAGE" appstreamcli compose --prefix=/ --origin="$APP_ID" --result-root=/app \
+    --data-dir=/app/share/app-info/xmls --icons-dir=/app/share/app-info/icons/flatpak \
+    --components="$APP_ID" /app
+  [[ -s $app/files/share/app-info/xmls/$APP_ID.xml.gz ]] || die "catalogue AppStream absent"
   # Klap renomme dans le dossier choisi, où qu'il soit : d'où l'accès à l'hôte.
   on_host flatpak build-finish "${app#/run/host}" --command=klap \
     --share=network --share=ipc --socket=wayland --socket=fallback-x11 \

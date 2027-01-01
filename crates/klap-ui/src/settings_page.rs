@@ -4,6 +4,7 @@ use gpui_kit::{
     component::{
         ActiveTheme as _, IconName, Sizable as _, StyledExt as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
+        checkbox::Checkbox,
         h_flex,
         input::{Input, InputEvent, InputState},
         notification::Notification,
@@ -15,7 +16,8 @@ use gpui_kit::{
     px,
 };
 use klap_application::{
-    EpisodeSource, MenuState, SecretKey, Settings, ThemeChoice, TitleLanguage, sample_name,
+    EpisodeSource, MenuState, Originals, SecretKey, Settings, ThemeChoice, TitleLanguage,
+    sample_name,
 };
 use klap_domain::{MediaKind, Variable};
 
@@ -27,18 +29,22 @@ use crate::{
 };
 
 const TMDB_KEY_URL: &str = "https://www.themoviedb.org/settings/api";
-const TVDB_KEY_URL: &str = "https://thetvdb.com/api-information";
 const SOURCES: [EpisodeSource; 2] = [EpisodeSource::Tmdb, EpisodeSource::Tvdb];
 const THEMES: [(ThemeChoice, &str); 3] = [
     (ThemeChoice::System, "theme-system"),
     (ThemeChoice::Light, "theme-light"),
     (ThemeChoice::Dark, "theme-dark"),
 ];
+const ORIGINALS: [(Originals, &str); 2] = [
+    (Originals::Delete, "originals-delete"),
+    (Originals::Trash, "originals-trash"),
+];
 const LANGUAGES: [Option<&str>; 3] = [None, Some("fr"), Some("en")];
 
 pub struct SettingsForm {
     templates: [(MediaKind, Entity<InputState>); 3],
-    keys: [(SecretKey, Entity<InputState>); 3],
+    folders: [(MediaKind, Entity<InputState>); 3],
+    keys: [(SecretKey, Entity<InputState>); 1],
     menu: MenuState,
     _subscriptions: Vec<Subscription>,
 }
@@ -72,7 +78,22 @@ impl SettingsForm {
             ));
             (kind, input)
         });
-        let keys = [SecretKey::Tmdb, SecretKey::Tvdb, SecretKey::TvdbPin].map(|key| {
+        let folders = MediaKind::ALL.map(|kind| {
+            let folder = settings.folder(kind).to_owned();
+            let input = cx.new(|cx| InputState::new(window, cx).default_value(folder));
+            subscriptions.push(cx.subscribe_in(
+                &input,
+                window,
+                move |this, input, event, window, cx| {
+                    let folder = input.read(cx).value().trim().to_owned();
+                    if matches!(event, InputEvent::Change) && this.settings.folder(kind) != folder {
+                        this.change_settings(window, cx, |s| s.set_folder(kind, folder));
+                    }
+                },
+            ));
+            (kind, input)
+        });
+        let keys = [SecretKey::Tmdb].map(|key| {
             let value = services.secrets.get(key).unwrap_or_default();
             let input = cx.new(|cx| {
                 InputState::new(window, cx)
@@ -90,6 +111,7 @@ impl SettingsForm {
         });
         Self {
             templates,
+            folders,
             keys,
             menu: services.menu.state(),
             _subscriptions: subscriptions,
@@ -153,7 +175,9 @@ impl KlapApp {
                     .child(self.render_keys(cx))
                     .child(self.render_formats(cx))
                     .child(self.render_library_root(cx))
+                    .child(self.render_tags(cx))
                     .child(self.render_track_rules(cx))
+                    .child(self.render_originals(cx))
                     .child(self.render_sources(cx))
                     .child(self.render_display(cx))
                     .children(self.render_menu(cx))
@@ -165,9 +189,7 @@ impl KlapApp {
         let mut section = section("settings-keys", cx).child(help("settings-key-help", cx));
         for (key, input) in &self.form.keys {
             let (label, url) = match key {
-                SecretKey::Tmdb => ("settings-key-tmdb", Some(TMDB_KEY_URL)),
-                SecretKey::Tvdb => ("settings-key-tvdb", Some(TVDB_KEY_URL)),
-                SecretKey::TvdbPin => ("settings-key-pin", None),
+                SecretKey::Tmdb => ("settings-key-tmdb", TMDB_KEY_URL),
             };
             section = section.child(
                 field(label, cx).child(
@@ -178,15 +200,13 @@ impl KlapApp {
                                 .flex_1()
                                 .child(Input::new(input).aria_label(tr(cx, label)).mask_toggle()),
                         )
-                        .when_some(url, |this, url| {
-                            this.child(
-                                Button::new(url)
-                                    .ghost()
-                                    .icon(IconName::ExternalLink)
-                                    .label(tr(cx, "settings-key-get"))
-                                    .on_click(move |_, _, cx| cx.open_url(url)),
-                            )
-                        }),
+                        .child(
+                            Button::new(url)
+                                .ghost()
+                                .icon(IconName::ExternalLink)
+                                .label(tr(cx, "settings-key-get"))
+                                .on_click(move |_, _, cx| cx.open_url(url)),
+                        ),
                 ),
             );
         }
@@ -206,10 +226,16 @@ impl KlapApp {
             let kind = *kind;
             let source = input.read(cx).value().to_string();
             let (sample, valid) = match sample_name(&source, kind, self.settings.organize) {
-                Ok(name) => (
-                    tr_with(cx, "settings-example", &[("name", text(name))]),
-                    true,
-                ),
+                Ok(name) => {
+                    let folder = self.settings.folder(kind).trim();
+                    let name = if self.settings.organize && !folder.is_empty() {
+                        format!("{folder}/{name}")
+                    } else {
+                        name
+                    };
+                    let example = tr_with(cx, "settings-example", &[("name", text(name))]);
+                    (example, true)
+                }
                 Err(issue) => (preview_issue(&issue, cx), false),
             };
             let names: Vec<_> = Variable::ALL
@@ -273,29 +299,76 @@ impl KlapApp {
             || tr(cx, "settings-folder-default"),
             |p| p.display().to_string().into(),
         );
-        section("settings-folder", cx).child(
-            h_flex()
-                .gap_2()
-                .child(div().flex_1().min_w_0().truncate().text_sm().child(label))
-                .when(root.is_some(), |this| {
-                    this.child(
-                        Button::new("reset-root")
-                            .ghost()
-                            .label(tr(cx, "settings-reset"))
+        let folders = self.form.folders.iter().map(|(kind, input)| {
+            let label = kind_label(*kind, cx);
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .child(div().text_sm().font_medium().child(label.clone()))
+                .child(Input::new(input).aria_label(label))
+        });
+        let folders = h_flex().gap_3().children(folders);
+        section("settings-folder", cx)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().truncate().text_sm().child(label))
+                    .when(root.is_some(), |this| {
+                        this.child(
+                            Button::new("reset-root")
+                                .ghost()
+                                .label(tr(cx, "settings-reset"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.change_settings(window, cx, |s| s.library_root = None);
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("choose-root")
+                            .icon(IconName::FolderOpen)
+                            .label(tr(cx, "settings-folder-choose"))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.change_settings(window, cx, |s| s.library_root = None);
+                                this.choose_library_root(window, cx)
                             })),
-                    )
-                })
-                .child(
-                    Button::new("choose-root")
-                        .icon(IconName::FolderOpen)
-                        .label(tr(cx, "settings-folder-choose"))
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.choose_library_root(window, cx)),
-                        ),
+                    ),
+            )
+            .child(folders)
+            .child(help("settings-folder-help", cx))
+    }
+
+    fn render_tags(&self, cx: &mut Context<Self>) -> Div {
+        section("settings-tags", cx)
+            .child(
+                h_flex().child(
+                    Checkbox::new("write-tags")
+                        .label(tr(cx, "settings-tags-write"))
+                        .checked(self.settings.write_tags)
+                        .on_change(cx.listener(|this, checked: &bool, window, cx| {
+                            let write = *checked;
+                            this.change_settings(window, cx, |s| s.write_tags = write);
+                        })),
                 ),
-        )
+            )
+            .child(help("settings-tags-help", cx))
+    }
+
+    fn render_originals(&self, cx: &mut Context<Self>) -> Div {
+        let selected = ORIGINALS
+            .iter()
+            .position(|(o, _)| *o == self.settings.originals);
+        section("settings-originals", cx)
+            .child(
+                RadioGroup::vertical("originals")
+                    .items_start()
+                    .children(ORIGINALS.map(|(_, key)| Radio::new(key).label(tr(cx, key))))
+                    .selected_index(selected)
+                    .on_change(cx.listener(|this, index: &usize, window, cx| {
+                        let originals = ORIGINALS[*index].0;
+                        this.change_settings(window, cx, |s| s.originals = originals);
+                    })),
+            )
+            .child(help("settings-originals-help", cx))
     }
 
     fn render_sources(&self, cx: &mut Context<Self>) -> Div {
@@ -316,6 +389,7 @@ impl KlapApp {
                         .on_change(cx.listener(move |this, index: &usize, window, cx| {
                             let source = SOURCES[*index];
                             this.change_settings(window, cx, |s| s.set_source(kind, source));
+                            this.identify_missing(cx);
                         })),
                 ),
             );

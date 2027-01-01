@@ -54,7 +54,7 @@ no-result-text = Change the search or the filter.
 scanning = Scanning folder…
 
 key-missing-title = A TMDB key is missing
-key-missing-text = It is free and needed to look up titles.
+key-missing-text = It is free. Without it, choose TVDB as the source in the settings.
 key-missing-action = Add key
 
 organize = Organise into folders
@@ -86,12 +86,22 @@ undone = { $count ->
     [one] 1 file has its old name back
    *[other] { $count } files have their old names back
 }
+redone = { $count ->
+    [one] 1 file has its new name back
+   *[other] { $count } files have their new names back
+}
 nothing-to-undo = Nothing to undo
 error-title = Something went wrong
 
 detail-title = Details
 detail-empty = Select a file to see its details.
 detail-kind = Type
+detail-source = Source
+detail-switch = Use the { $provider } entry
+detail-no-link = No { $provider } entry is linked to this title. The current choice is kept.
+detail-tags = The video's metadata will be completed.
+tab-search = Search
+tab-tracks = Tracks
 kind-movie = Movie
 kind-series = Series
 kind-anime = Anime
@@ -105,6 +115,11 @@ detail-whole-series = Apply to all { $count } episodes of the series
 detail-series-help = The chosen type and title apply to every episode.
 detail-candidates = Suggestions
 detail-choose = Choose
+sheet-view = View details
+sheet-titles = Other titles
+sheet-no-overview = No summary available.
+sheet-open = Open on { $provider }
+sheet-close = Close
 detail-chosen = Chosen
 detail-no-candidate = No suggestions. Try another title.
 detail-no-anime = No anime matches. Try another title or another type.
@@ -150,19 +165,25 @@ settings-reset = Reset
 settings-folder = Library folder
 settings-folder-default = The scanned folder
 settings-folder-choose = Choose folder
+settings-folder-help = Each type has its own folder. Leave empty to use the folder above directly.
+settings-tags = Metadata
+settings-tags-write = Complete video metadata
+settings-tags-help = Klap writes the title, season, episode, year, summary and identifiers into MKV and WebM files. Each video to complete is copied in full. A video that is already up to date is not copied.
+settings-originals = Originals of copied videos
+originals-delete = Delete permanently
+originals-trash = Move to the trash
+settings-originals-help = Klap copies a video to complete its metadata or remove tracks. The original is only removed once the copy has been read back and checked. The trash lets you recover it, but keeps using the space.
 settings-sources = Sources
 settings-source-movie = Movies
 settings-source-series = Series
 settings-source-anime = Anime episodes
 settings-anilist = AniList recognises anime and their alternative titles, without a key.
-settings-keys = API keys
+settings-keys = API key
 settings-key-tmdb = TMDB key or token
-settings-key-tvdb = TVDB key (optional)
-settings-key-pin = TVDB PIN (if required)
-settings-key-help = Keys are kept in the system keyring.
+settings-key-help = The key is kept in the system keyring. TVDB and AniList do not need one.
 settings-key-get = Get a key
 settings-save = Save
-settings-saved = Keys saved
+settings-saved = Key saved
 settings-key-volatile = No system keyring is available: keys will be forgotten on exit. On Linux, enable a keyring service (oo7, gnome-keyring or KWallet). ({ $detail })
 settings-display = Display
 settings-title-language = Title language
@@ -190,8 +211,10 @@ about-tvdb = Metadata provided by TheTVDB. Please consider adding missing inform
 about-anilist = Anime titles come from AniList.
 
 history-empty-title = No renames yet
-history-empty-text = Your renames will appear here and can be undone.
+history-empty-text = Your renames will appear here and can be undone, then redone.
 history-undone = Undone
+history-redone = Undone, then redone
+history-redo = Redo
 history-undo-last = Undo last rename
 history-count = { $count ->
     [one] 1 file
@@ -217,15 +240,21 @@ tracks-partial = { $count } of { $total } episodes
 tracks-reset = Back to settings
 tracks-unsupported = Klap only changes tracks in MKV and WebM files.
 tracks-unreadable = Tracks cannot be read ({ $detail }).
-tracks-progress = Tracks: video { $done } of { $total }
+tracks-progress = Copying: video { $done } of { $total }
 tracks-stopped = Stopped. The remaining videos are unchanged.
 tracks-done = { $count ->
-    [one] 1 video rewritten. The original is in the trash.
-   *[other] { $count } videos rewritten. The originals are in the trash.
+    [one] 1 video copied. { $originals ->
+        [delete] The original was deleted.
+       *[trash] The original is in the trash.
+    }
+   *[other] { $count } videos copied. { $originals ->
+        [delete] The originals were deleted.
+       *[trash] The originals are in the trash.
+    }
 }
 tracks-failures = { $count ->
-    [one] The tracks of one video could not be changed: { $first }
-   *[other] The tracks of { $count } videos could not be changed. First: { $first }
+    [one] 1 video could not be copied: { $first }
+   *[other] { $count } videos could not be copied. First: { $first }
 }
 stop = Stop
 decimal-separator = .
@@ -234,13 +263,20 @@ confirm-title-tracks = { $count ->
    *[other] Process { $count } videos?
 }
 confirm-tracks = { $videos ->
-    [one] 1 video will be rewritten
-   *[other] { $videos } videos will be rewritten
-}, with { $tracks ->
+    [one] 1 video will be copied
+   *[other] { $videos } videos will be copied
+}: { $tags ->
+    [0] metadata unchanged
+    [one] metadata completed in 1 video
+   *[other] metadata completed in { $tags } videos
+}, { $tracks ->
     [0] no track removed
     [one] 1 track removed
    *[other] { $tracks } tracks removed
-}. About { $size } GB of free space is needed. Originals go to the trash: “Undo” restores names, not tracks.
+}. About { $size } GB of free space is needed. { $originals ->
+    [delete] The originals will be permanently deleted
+   *[trash] The originals go to the trash
+}: “Undo” restores names, not video contents.
 settings-tracks = Audio and subtitle tracks
 settings-tracks-help = Tick the languages to keep; with none ticked, everything is kept. Only MKV and WebM videos with several tracks are affected, and if no language fits, nothing is removed.
 settings-tracks-audio = Audio to keep

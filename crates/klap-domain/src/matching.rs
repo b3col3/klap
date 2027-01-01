@@ -328,6 +328,7 @@ mod tests {
             year: Some(year),
             overview: None,
             poster_url: None,
+            links: crate::Links::default(),
         }
     }
 

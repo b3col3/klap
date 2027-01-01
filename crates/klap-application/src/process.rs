@@ -8,16 +8,28 @@ use std::{
     },
 };
 
-use klap_domain::{RenamePlan, TrackEdit};
+use klap_domain::{RenamePlan, TrackEdit, VideoTags};
 
-use crate::{ApplyRenamePlan, ApplyReport, FileMover, PortError, TrackWriter, Trash};
+use crate::{ApplyRenamePlan, ApplyReport, FileMover, Originals, PortError, TrackWriter, Trash};
 
-/// Vidéo dont les pistes doivent changer.
+/// Vidéo à réécrire : ses pistes ou ses métadonnées changent.
 #[derive(Debug, Clone)]
 pub struct TrackJob {
     pub video: PathBuf,
     pub size: u64,
     pub edit: TrackEdit,
+    /// Absentes si elles sont déjà inscrites.
+    pub tags: Option<VideoTags>,
+}
+
+/// Place libre à prévoir. Un original supprimé rend la sienne avant la copie
+/// suivante ; la corbeille, elle, la garde.
+pub fn needed_space(jobs: &[TrackJob], originals: Originals) -> u64 {
+    let sizes = jobs.iter().map(|job| job.size);
+    match originals {
+        Originals::Delete => sizes.max().unwrap_or(0),
+        Originals::Trash => sizes.sum(),
+    }
 }
 
 /// Avancement : vidéos déjà traitées, total, et part de la taille écrite.
@@ -37,10 +49,11 @@ pub struct ProcessReport {
     pub cancelled: bool,
 }
 
-/// Retire les pistes superflues, puis renomme.
+/// Retire les pistes superflues, complète les métadonnées, puis renomme.
 ///
-/// Les pistes passent d'abord : l'original part à la corbeille sous son ancien
-/// nom. Une vidéo dont les pistes n'ont pas pu changer n'est pas renommée.
+/// Les pistes passent d'abord : l'original est supprimé, ou part à la
+/// corbeille sous son ancien nom. Une vidéo dont les pistes n'ont pas pu changer n'est pas renommée ; des
+/// métadonnées manquantes, elles, n'empêchent rien.
 #[derive(Clone)]
 pub struct ProcessVideos {
     mover: Arc<dyn FileMover>,
@@ -70,6 +83,7 @@ impl ProcessVideos {
         &self,
         plan: &RenamePlan,
         jobs: &[TrackJob],
+        originals: Originals,
         progress: &dyn Fn(Progress),
         cancel: &AtomicBool,
     ) -> Result<ProcessReport, PortError> {
@@ -93,10 +107,12 @@ impl ProcessVideos {
                 skipped.insert(&job.video);
                 continue;
             }
-            match self.clean(job, &advance) {
+            match self.clean(job, originals, &advance) {
                 Ok(()) => report.cleaned.push(job.video.clone()),
                 Err(error) => {
-                    skipped.insert(&job.video);
+                    if !job.edit.is_empty() || cancel.load(Ordering::Relaxed) {
+                        skipped.insert(&job.video);
+                    }
                     if !cancel.load(Ordering::Relaxed) {
                         report.failures.push((job.video.clone(), error));
                     }
@@ -122,7 +138,12 @@ impl ProcessVideos {
     }
 
     /// À tout moment, il reste une vidéo complète sous un nom visible.
-    fn clean(&self, job: &TrackJob, progress: &dyn Fn(f32) -> bool) -> Result<(), PortError> {
+    fn clean(
+        &self,
+        job: &TrackJob,
+        originals: Originals,
+        progress: &dyn Fn(f32) -> bool,
+    ) -> Result<(), PortError> {
         let video = &job.video;
         let partial = beside(video, |stem| {
             stem.push(".klap");
@@ -139,12 +160,17 @@ impl ProcessVideos {
                 ready.display()
             )));
         }
-        self.writer.write(video, &partial, &job.edit, progress)?;
+        self.writer
+            .write(video, &partial, &job.edit, job.tags.as_ref(), progress)?;
         if let Err(error) = self.mover.rename(&partial, &ready) {
             self.writer.discard(&partial);
             return Err(error);
         }
-        if let Err(error) = self.trash.send(video) {
+        let removed = match originals {
+            Originals::Delete => self.trash.delete(video),
+            Originals::Trash => self.trash.send(video),
+        };
+        if let Err(error) = removed {
             // L'original n'est plus là : la copie est alors la seule vidéo.
             if self.mover.exists(video) {
                 self.writer.discard(&ready);
@@ -230,6 +256,7 @@ mod tests {
             _: &Path,
             output: &Path,
             _: &TrackEdit,
+            _: Option<&VideoTags>,
             progress: &dyn Fn(f32) -> bool,
         ) -> Result<(), PortError> {
             self.step()?;
@@ -255,6 +282,17 @@ mod tests {
             self.trash.lock().unwrap().push(path.into());
             Ok(())
         }
+
+        fn delete(&self, path: &Path) -> Result<(), PortError> {
+            self.step()?;
+            let mut files = self.files.lock().unwrap();
+            assert!(
+                files.values().any(|content| *content == "neuf"),
+                "the copy comes first"
+            );
+            assert_eq!(files.remove(path), Some("original"));
+            Ok(())
+        }
     }
 
     #[derive(Default)]
@@ -270,7 +308,11 @@ mod tests {
         }
     }
 
-    fn run(fail_at: Option<usize>, cancel_after: Option<usize>) -> (Arc<Disk>, ProcessReport) {
+    fn run(
+        originals: Originals,
+        fail_at: Option<usize>,
+        cancel_after: Option<usize>,
+    ) -> (Arc<Disk>, ProcessReport) {
         let names = ["a.mkv", "b.mkv", "c.mkv"];
         let disk = Arc::new(Disk {
             files: Mutex::new(names.map(|n| (n.into(), "original")).into()),
@@ -295,7 +337,12 @@ mod tests {
         let jobs = ["a.mkv", "b.mkv"].map(|video| TrackJob {
             video: video.into(),
             size: 10,
-            edit: TrackEdit::default(),
+            // « b » ne change que de métadonnées.
+            edit: TrackEdit {
+                remove: (video == "a.mkv").then_some(1).into_iter().collect(),
+                ..TrackEdit::default()
+            },
+            tags: Some(VideoTags::default()),
         });
         let cancel = AtomicBool::new(false);
         let apply = ApplyRenamePlan::new(disk.clone(), Arc::new(Journal::default()));
@@ -306,24 +353,29 @@ mod tests {
                 cancel.store(true, Ordering::Relaxed);
             }
         };
-        let report = process.run(&plan, &jobs, &progress, &cancel).unwrap();
+        let report = process
+            .run(&plan, &jobs, originals, &progress, &cancel)
+            .unwrap();
         (disk, report)
     }
 
     #[test]
     fn cleans_then_renames() {
-        let (disk, report) = run(None, None);
-        assert_eq!(disk.names(), ["A.mkv=neuf", "C.mkv=original", "b.mkv=neuf"]);
-        assert_eq!(disk.trash.lock().unwrap().len(), 2);
-        assert_eq!((report.cleaned.len(), report.rename.renamed.len()), (2, 2));
-        assert!(!report.cancelled && report.failures.is_empty());
+        for (originals, kept) in [(Originals::Delete, 0), (Originals::Trash, 2)] {
+            let (disk, report) = run(originals, None, None);
+            assert_eq!(disk.names(), ["A.mkv=neuf", "C.mkv=original", "b.mkv=neuf"]);
+            assert_eq!(disk.trash.lock().unwrap().len(), kept);
+            assert_eq!((report.cleaned.len(), report.rename.renamed.len()), (2, 2));
+            assert!(!report.cancelled && report.failures.is_empty());
+        }
     }
 
     #[test]
     fn a_failure_never_loses_a_video() {
         // Réécrire, montrer, jeter, remettre : l'échec tombe sur chaque étape.
-        for step in 1..=4 {
-            let (disk, report) = run(Some(step), None);
+        let modes = [Originals::Delete, Originals::Trash];
+        for (step, originals) in (1..=4).flat_map(|s| modes.map(|m| (s, m))) {
+            let (disk, report) = run(originals, Some(step), None);
             assert_eq!(report.failures.len(), 1, "step {step}");
             let names = disk.names();
             let expected = if step == 4 {
@@ -341,14 +393,26 @@ mod tests {
     }
 
     #[test]
+    fn deleting_needs_less_room() {
+        let jobs = [30, 10].map(|size| TrackJob {
+            video: "a.mkv".into(),
+            size,
+            edit: TrackEdit::default(),
+            tags: None,
+        });
+        assert_eq!(needed_space(&jobs, Originals::Delete), 30);
+        assert_eq!(needed_space(&jobs, Originals::Trash), 40);
+    }
+
+    #[test]
     fn stopping_leaves_the_rest_untouched() {
-        let (disk, report) = run(None, Some(0));
+        let (disk, report) = run(Originals::Delete, None, Some(0));
         assert!(report.cancelled && report.failures.is_empty());
         assert_eq!(
             disk.names(),
             ["a.mkv=original", "b.mkv=original", "c.mkv=original"]
         );
-        let (disk, report) = run(None, Some(1));
+        let (disk, report) = run(Originals::Delete, None, Some(1));
         assert_eq!(report.cleaned, [PathBuf::from("a.mkv")]);
         assert_eq!(
             disk.names(),
